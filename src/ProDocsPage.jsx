@@ -1061,7 +1061,7 @@ export default function ProDocsPage() {
 
           <div style={{ padding: '12px', borderTop: '1px solid #1E293B', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {chatMessages.length > 0 ? (
-              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', marginBottom: '8px' }}>
+              <div style={{ flex: 1, minHeight: '240px', overflowY: 'auto', marginBottom: '8px' }}>
                 {chatMessages.map((msg, i) => (
                   <div key={i} style={{ marginBottom: '6px' }}>
                     <div style={{ fontSize: '10px', color: msg.role === 'user' ? '#D4AF37' : '#64748B', marginBottom: '2px' }}>
