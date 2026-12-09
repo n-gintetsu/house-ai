@@ -8,7 +8,7 @@ const supabaseAdmin = createClient(
 )
 
 // 後から1行で変更できるようにここへ集約する
-const MODEL = 'claude-sonnet-4-5'
+const MODEL = 'claude-sonnet-4-6'
 const MAX_TOKENS = 3000
 const MAX_TOKENS_GROUP = 4000
 const MAX_FILES = 8
