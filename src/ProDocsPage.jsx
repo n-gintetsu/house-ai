@@ -983,7 +983,7 @@ export default function ProDocsPage() {
           <ArrowLeft size={18} color="#E2E8F0" />
         </button>
 
-        <div style={{ width: '30%', minWidth: '260px', background: '#0D1117', borderRight: '1px solid #1E293B', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ width: '30%', minWidth: '260px', background: '#0D1117', borderRight: '1px solid #1E293B', display: 'flex', flexDirection: 'column', overflowY: 'auto' }}>
           <div style={{ padding: '16px', borderBottom: '1px solid #1E293B' }}>
             <div style={{ fontSize: '12px', color: '#D4AF37' }}>AI重説ドラフト</div>
             <div style={{ fontSize: '11px', color: '#64748B', marginTop: '4px' }}>{address}</div>
