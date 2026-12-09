@@ -10,11 +10,12 @@ const supabaseAdmin = createClient(
 
 const MAX_TEMPLATE_BASE64_CHARS = 4000000
 const EMPTY_CHECKBOX = '□'
-const SUPPORTED_PROPERTY_TYPES = ['土地', '戸建']
+const SUPPORTED_PROPERTY_TYPES = ['土地', '戸建', 'マンション']
 // エラーメッセージ用の人間向け書式名（シート名とは別）
 const FORMAT_LABELS = {
   '土地': '『重要事項説明書（土地の売買・交換用）』',
   '戸建': '『重要事項説明書（土地建物の売買・交換用）』',
+  'マンション': '『重要事項説明書（区分所有建物の売買・交換用）』',
 }
 
 export function escapeXml(text) {
@@ -161,10 +162,10 @@ export default async function handler(req, res) {
 
   const { template, draft, propertyType } = body
 
-  // セル座標は書式ごとに異なるため、マップのある物件種別（土地・戸建）以外はサーバー側でも弾く
+  // セル座標は書式ごとに異なるため、マップのある物件種別（土地・戸建・マンション）以外はサーバー側でも弾く
   if (typeof propertyType !== 'string' || SUPPORTED_PROPERTY_TYPES.indexOf(propertyType) === -1) {
     return res.status(400).json({
-      error: '現在この機能は土地・土地建物の売買・交換用の書式のみに対応しています。区分所有建物（マンション）の書式は準備中です',
+      error: '現在この機能は土地・土地建物・区分所有建物の売買・交換用の書式に対応しています',
       code: 'unsupported_property_type',
     })
   }
