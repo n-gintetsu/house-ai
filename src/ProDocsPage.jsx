@@ -1375,13 +1375,13 @@ export default function ProDocsPage() {
 
                 {propertyType === '戸建' ? (
                   <div style={{ fontSize: '11px', color: '#64748B', marginTop: '10px' }}>
-                    建物の床面積と新築年月日は、書式が階別・元号別の分割入力のため転記されません。手入力してください。
+                    建物が4階以上ある場合、床面積は転記されません。手入力してください。
                   </div>
                 ) : null}
 
                 {propertyType === 'マンション' ? (
                   <div style={{ fontSize: '11px', color: '#64748B', marginTop: '10px' }}>
-                    新築時期と滞納額は転記されません。手入力してください。
+                    滞納額は転記されません。手入力してください。
                   </div>
                 ) : null}
 
