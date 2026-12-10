@@ -27,6 +27,36 @@ const AGENT_FIELDS = [
 const PHRASES_KEY = 'juusetsu_phrases_v1'
 const PHRASE_TYPES = ['土地', '戸建', 'マンション']
 const PHRASE_LIMIT = 900
+// 「Ⅲ その他の事項 １ 添付書類」の印刷済みの書類名（lib/juusetsu-excel-map.js の attachments.list.preset と同じ名前・同じ順）
+// label は画面に出す名前、names は AI の答えと照らし合わせる名前
+const ATTACHMENT_PRESETS = {
+  '土地': [
+    { label: '売買契約書（案）', names: ['売買契約書（案）'] },
+    { label: '土地登記事項証明書', names: ['土地登記事項証明書'] },
+    { label: '公図', names: ['公図'] },
+    { label: '重要事項説明書説明資料', names: ['重要事項説明書説明資料'] },
+  ],
+  '戸建': [
+    { label: '売買契約書（案）', names: ['売買契約書（案）'] },
+    { label: '土地登記事項証明書', names: ['土地登記事項証明書'] },
+    { label: '建物登記事項証明書', names: ['建物登記事項証明書'] },
+    { label: '公図', names: ['公図'] },
+    { label: '重要事項説明書説明資料', names: ['重要事項説明書説明資料'] },
+  ],
+  'マンション': [
+    { label: '売買契約書（案）', names: ['売買契約書（案）'] },
+    { label: '区分建物全部事項証明書', names: ['区分建物全部事項証明書', '建物登記事項証明書'] },
+    { label: '管理規約', names: ['管理規約'] },
+    { label: '使用細則', names: ['使用細則'] },
+    { label: '重要事項説明書説明資料', names: ['重要事項説明書説明資料'] },
+    { label: '管理組合総会議事録', names: ['管理組合総会議事録'] },
+    { label: '修繕実施記録', names: ['修繕実施記録'] },
+  ],
+}
+// 「その他の添付書類」の行の上限（Excel のその他の行の数）
+const ATTACHMENT_EXTRA_LIMIT = { '土地': 12, '戸建': 11, 'マンション': 9 }
+// 最初は ☑ を付けない印刷済みの書類
+const ATTACHMENT_PRESET_OFF = '重要事項説明書説明資料'
 // 「Ⅲ その他の事項」の初期文例。group は others（その他の事項）か special（売買契約特約条項）
 const DEFAULT_PHRASES = [
   { id: 'others_1', group: 'others', title: '周辺環境', text: '本物件の周辺は第三者の所有地であり、将来、建物の建築等により、眺望・日照・通風などの周辺環境が変わる場合があります。', types: ['土地', '戸建', 'マンション'], on: true },
@@ -314,6 +344,9 @@ export default function ProDocsPage() {
   const [coverBuildingKind, setCoverBuildingKind] = useState('土地付建物')
   const [coverSellerAddress, setCoverSellerAddress] = useState(null)
   const [coverSellerName, setCoverSellerName] = useState(null)
+  // 添付書類（転記用）。null の間は AI の答えから作り、宅建士が一度でも操作したらその内容を保持する
+  // 形式: { preset: { 書類名label: true/false }, extra: [{ id, name, on }] }
+  const [attachmentEdits, setAttachmentEdits] = useState(null)
   // 自社情報（宅建業者・宅建士）。localStorage に保存して次回読み込む
   const [companyProfile, setCompanyProfile] = useState({})
   const [companyOpen, setCompanyOpen] = useState(false)
@@ -670,8 +703,8 @@ export default function ProDocsPage() {
         URL.revokeObjectURL(url)
         setExportResult({
           written: data.written || 0,
-          // 表紙（cover）・その他の事項（others）の未入力は「書類から判定できなかった」件数に含めない
-          skipped: Array.isArray(data.skipped) ? data.skipped.filter(s => !s || (s.category !== 'cover' && s.category !== 'others')).length : 0,
+          // 表紙（cover）・その他の事項（others）・添付書類（attachments）の未入力は「書類から判定できなかった」件数に含めない
+          skipped: Array.isArray(data.skipped) ? data.skipped.filter(s => !s || (s.category !== 'cover' && s.category !== 'others' && s.category !== 'attachments')).length : 0,
         })
         setExportLoading(false)
       })
@@ -815,6 +848,12 @@ export default function ProDocsPage() {
     }
     base.cover = cover
 
+    // 添付書類。☑ の付いた書類名を画面の並び順に「、」でつなぐ。1つもなければ入れない
+    const attachmentList = buildAttachmentList()
+    if (attachmentList !== '') {
+      base.attachments = { list: attachmentList }
+    }
+
     // Ⅲ その他の事項（文例集で選んだ文章）。選んだ文例がなければ入れない
     const othersText = buildPhraseText()
     if (othersText !== '') {
@@ -822,6 +861,84 @@ export default function ProDocsPage() {
     }
 
     return base
+  }
+
+  // AI の答え（property_info.attached_documents）を書類名の配列にする
+  const getAiAttachmentNames = () => {
+    const section = draft ? draft.property_info : null
+    const raw = section && typeof section === 'object' ? section.attached_documents : null
+    let value = raw
+    if (raw !== null && raw !== undefined && typeof raw === 'object') value = raw.value
+    if (value === null || value === undefined) return []
+    const names = []
+    String(value).split(/[、，,]/).forEach(n => {
+      const t = n.trim()
+      if (t !== '' && names.indexOf(t) === -1) names.push(t)
+    })
+    return names
+  }
+
+  // 画面に出す添付書類の状態。宅建士が操作していなければ AI の答えから作る
+  const getAttachmentState = () => {
+    if (attachmentEdits) return attachmentEdits
+    const presets = ATTACHMENT_PRESETS[propertyType] || []
+    const names = getAiAttachmentNames()
+    const preset = {}
+    const presetNames = []
+    for (const p of presets) {
+      preset[p.label] = p.label !== ATTACHMENT_PRESET_OFF && p.names.some(n => names.indexOf(n) !== -1)
+      p.names.forEach(n => presetNames.push(n))
+    }
+    const extra = names
+      .filter(n => presetNames.indexOf(n) === -1)
+      .map((n, i) => ({ id: 'ai_' + i, name: n, on: true }))
+    return { preset: preset, extra: extra }
+  }
+
+  // 操作のたびに今の状態を写し取ってから変える（以後は AI の答えで上書きしない）
+  const updateAttachments = (change) => {
+    setAttachmentEdits(prev => {
+      const current = prev || getAttachmentState()
+      const next = {
+        preset: Object.assign({}, current.preset),
+        extra: current.extra.map(e => Object.assign({}, e)),
+      }
+      change(next)
+      return next
+    })
+  }
+
+  const toggleAttachmentPreset = (label) => {
+    updateAttachments(next => { next.preset[label] = next.preset[label] !== true })
+  }
+
+  const updateAttachmentExtra = (id, patch) => {
+    updateAttachments(next => {
+      next.extra = next.extra.map(e => (e.id === id ? Object.assign({}, e, patch) : e))
+    })
+  }
+
+  const removeAttachmentExtra = (id) => {
+    updateAttachments(next => { next.extra = next.extra.filter(e => e.id !== id) })
+  }
+
+  const addAttachmentExtra = () => {
+    const id = 'add_' + Date.now()
+    updateAttachments(next => { next.extra = next.extra.concat([{ id: id, name: '', on: true }]) })
+  }
+
+  // 転記用の文字列：☑ の印刷済みの書類名、☑ の空でないその他の書類名の順に「、」でつなぐ
+  const buildAttachmentList = () => {
+    const state = getAttachmentState()
+    const names = []
+    for (const p of (ATTACHMENT_PRESETS[propertyType] || [])) {
+      if (state.preset[p.label] === true) names.push(p.label)
+    }
+    for (const e of state.extra) {
+      const t = typeof e.name === 'string' ? e.name.trim() : ''
+      if (e.on === true && t !== '') names.push(t)
+    }
+    return names.join('、')
   }
 
   // 今の物件種別が対象で、選ばれている文例
@@ -1459,6 +1576,12 @@ export default function ProDocsPage() {
                 setRunId(crypto.randomUUID())
                 // 新規生成なので手入力もリセットする（作り直しでは保持する）
                 setManualEdits({})
+                // 物件ごとに違う転記用の入力も戻す（取引態様・建物の種類・自社情報・宅建士の選択・文例集は戻さない）
+                setAttachmentEdits(null)
+                setCoverExplainDate('')
+                setCoverBuyerName('')
+                setCoverSellerAddress(null)
+                setCoverSellerName(null)
                 setLogIndex(0)
                 setScreen('analyzing')
               }
@@ -1772,6 +1895,58 @@ export default function ProDocsPage() {
                     Excelファイルを選択
                   </button>
                 )}
+
+                <div style={{ marginTop: '16px', marginBottom: '16px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: '500', color: '#E2E8F0', marginBottom: '12px' }}>添付書類</div>
+                  {(ATTACHMENT_PRESETS[propertyType] || []).map(p => (
+                    <label key={p.label} style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '13px', color: '#E2E8F0', cursor: 'pointer', marginBottom: '8px' }}>
+                      <input
+                        type="checkbox"
+                        checked={getAttachmentState().preset[p.label] === true}
+                        onChange={() => toggleAttachmentPreset(p.label)}
+                        style={{ fontSize: '16px', width: '18px', height: '18px', accentColor: '#c9a84c', cursor: 'pointer', flexShrink: 0 }}
+                      />
+                      {p.label}
+                    </label>
+                  ))}
+
+                  <div style={Object.assign({}, coverLabelStyle, { marginTop: '12px' })}>その他の添付書類</div>
+                  {getAttachmentState().extra.map(e => (
+                    <div key={e.id} style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px' }}>
+                      <input
+                        type="checkbox"
+                        checked={e.on === true}
+                        onChange={() => updateAttachmentExtra(e.id, { on: e.on !== true })}
+                        style={{ fontSize: '16px', width: '18px', height: '18px', accentColor: '#c9a84c', cursor: 'pointer', flexShrink: 0 }}
+                      />
+                      <input
+                        type="text"
+                        value={e.name}
+                        onChange={ev => updateAttachmentExtra(e.id, { name: ev.target.value })}
+                        placeholder="書類名"
+                        style={Object.assign({}, coverInputStyle, { flex: 1, minWidth: 0, padding: '8px 12px' })}
+                      />
+                      <button
+                        onClick={() => removeAttachmentExtra(e.id)}
+                        style={{ background: 'transparent', border: '1px solid #7F1D1D', color: '#EF4444', padding: '4px 10px', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: '400', flexShrink: 0 }}
+                      >
+                        削除
+                      </button>
+                    </div>
+                  ))}
+                  {getAttachmentState().extra.length < (ATTACHMENT_EXTRA_LIMIT[propertyType] || 0) ? (
+                    <button
+                      onClick={addAttachmentExtra}
+                      style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '10px', width: '100%', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: '400' }}
+                    >
+                      書類を追加
+                    </button>
+                  ) : (
+                    <div style={{ fontSize: '12px', color: getAttachmentState().extra.length > (ATTACHMENT_EXTRA_LIMIT[propertyType] || 0) ? '#FACC15' : '#64748B' }}>
+                      {'その他の添付書類は' + (ATTACHMENT_EXTRA_LIMIT[propertyType] || 0) + '件まで転記できます' + (getAttachmentState().extra.length > (ATTACHMENT_EXTRA_LIMIT[propertyType] || 0) ? '（超えた分は転記されません）' : '')}
+                    </div>
+                  )}
+                </div>
 
                 <div style={{ marginTop: '16px', marginBottom: '16px' }}>
                   <div style={{ fontSize: '13px', fontWeight: '500', color: '#E2E8F0', marginBottom: '12px' }}>表紙の情報</div>
