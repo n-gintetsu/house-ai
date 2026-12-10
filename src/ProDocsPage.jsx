@@ -141,7 +141,8 @@ function processLargePdf(file) {
         }
       })
     })
-    .catch(() => {
+    .catch((err) => {
+      console.error('processLargePdf failed:', err)
       throw new Error('PDFの画像化に失敗しました。必要なページだけを保存し直して添付してください')
     })
 }
