@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { ChevronUp, ChevronDown, ArrowLeft } from 'lucide-react'
+import { ChevronUp, ChevronDown, ArrowLeft, X } from 'lucide-react'
 import { GROUPS } from '../lib/juusetsu-schema.js'
 import { supabase } from './supabaseClient'
 
@@ -250,6 +250,7 @@ export default function ProDocsPage() {
   const [progressDone, setProgressDone] = useState(0)
   const [progressTotal, setProgressTotal] = useState(0)
   const [failedGroups, setFailedGroups] = useState([])
+  const [doneBannerClosed, setDoneBannerClosed] = useState(false)
   const [fileProcessing, setFileProcessing] = useState(false)
   const [user, setUser] = useState(null)
   const [authChecking, setAuthChecking] = useState(true)
@@ -313,6 +314,7 @@ export default function ProDocsPage() {
     setProgressTotal(GROUPS.length)
     setProgressDone(0)
     setFailedGroups([])
+    setDoneBannerClosed(false)
     const confidences = []
 
     const runGroup = (groupId, encoded) => {
@@ -800,6 +802,38 @@ export default function ProDocsPage() {
     ) : null
   }
 
+  // 生成の進み具合の帯。g1 の失敗で作り直しが止まった場合は regenError を出すので、ここでは出さない。
+  const renderProgressBanner = () => {
+    if (progressTotal === 0 || regenError !== '') return null
+    if (progressDone < progressTotal) {
+      return (
+        <div style={{ background: '#1a1505', border: '1px solid #D4AF37', color: '#D4AF37', padding: '8px 12px', borderRadius: '6px', fontSize: '12px', marginBottom: '16px' }}>
+          AIが書類を読み取り中です（{progressDone}/{progressTotal}）… 完了までこのままお待ちください
+        </div>
+      )
+    }
+    if (failedGroups.length > 0) {
+      const failedLabels = GROUPS.filter(g => failedGroups.indexOf(g.id) !== -1).map(g => g.label).join('、')
+      return (
+        <div style={{ background: '#1c1007', border: '1px solid #92400e', color: '#fbbf24', padding: '8px 12px', borderRadius: '6px', fontSize: '12px', marginBottom: '16px' }}>
+          一部のカテゴリの読み取りに失敗しました（{failedLabels}）。「この内容で作り直す」をお試しください
+        </div>
+      )
+    }
+    return doneBannerClosed ? null : (
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', background: '#052e16', border: '1px solid #166534', color: '#4ade80', padding: '8px 12px', borderRadius: '6px', fontSize: '12px', marginBottom: '16px' }}>
+        <span>AIの読み取りが完了しました。各項目の内容をご確認ください</span>
+        <button
+          onClick={() => setDoneBannerClosed(true)}
+          aria-label="閉じる"
+          style={{ background: 'transparent', border: 'none', color: '#4ade80', cursor: 'pointer', padding: '0', display: 'flex', alignItems: 'center' }}
+        >
+          <X size={14} />
+        </button>
+      </div>
+    )
+  }
+
   const renderSection = () => {
     const item = menuItems[activeItem]
     if (!item) return null
@@ -807,6 +841,7 @@ export default function ProDocsPage() {
 
     return (
       <div>
+        {renderProgressBanner()}
         <div style={{ fontSize: '20px', fontWeight: '500', marginBottom: '16px', color: '#E2E8F0' }}>{item.label}</div>
         {section ? renderStatusBanner(section.status) : null}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
