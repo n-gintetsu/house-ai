@@ -24,6 +24,28 @@ const AGENT_FIELDS = [
   { key: 'agent_office_address', label: '事務所所在地' },
   { key: 'agent_office_tel', label: '事務所TEL' },
 ]
+const PHRASES_KEY = 'juusetsu_phrases_v1'
+const PHRASE_TYPES = ['土地', '戸建', 'マンション']
+const PHRASE_LIMIT = 900
+// 「Ⅲ その他の事項」の初期文例。group は others（その他の事項）か special（売買契約特約条項）
+const DEFAULT_PHRASES = [
+  { id: 'others_1', group: 'others', title: '周辺環境', text: '本物件の周辺は第三者の所有地であり、将来、建物の建築等により、眺望・日照・通風などの周辺環境が変わる場合があります。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'others_2', group: 'others', title: '法令の改正', text: '法令に基づく制限の内容は、本説明時点のものです。将来、法令の改正等により、制限が加わったり緩和されたりする場合があります。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'others_3', group: 'others', title: '経年劣化', text: '本物件は中古物件のため、建物・設備には経年による劣化・傷・汚れ等があります。あらかじめご了承ください。', types: ['戸建', 'マンション'], on: true },
+  { id: 'others_4', group: 'others', title: 'アスベスト', text: '本物件の建物にアスベストを含む建材が使われているかどうかは不明です。将来、解体や改修を行う際は関係法令に従った処理が必要となり、そのための費用がかかる場合があります。', types: ['戸建', 'マンション'], on: true },
+  { id: 'others_5', group: 'others', title: '地中の埋設物', text: '本物件の地中にある上下水道管・ガス管等の埋設物の位置や状態は確認できていません。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'others_6', group: 'others', title: '住宅用火災警報器', text: '消防法及び市町村の条例により、住宅には住宅用火災警報器の設置と維持が義務付けられています。', types: ['戸建', 'マンション'], on: true },
+  { id: 'others_7', group: 'others', title: '税制', text: '税金の控除や軽減を受けるには、税務署等への申告が必要です。適用の条件や税額は個別に異なるため、税務署等に直接ご確認ください。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'others_8', group: 'others', title: '管理組合の役員', text: '管理規約等により、将来、管理組合の役員等に選ばれる場合があります。', types: ['マンション'], on: true },
+  { id: 'others_9', group: 'others', title: '結露', text: '気象条件や室内の換気の状況等により、結露が発生する場合があります。カビの発生を防ぐため、十分な換気を心がけてください。', types: ['戸建', 'マンション'], on: false },
+  { id: 'special_1', group: 'special', title: '手付金の支払方法', text: '【手付金の支払方法】手付金は売主の指定する口座への振込みにより支払うものとし、振込手数料は買主の負担とします。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'special_2', group: 'special', title: '現況有姿', text: '【現況有姿】本物件は現況有姿のまま引き渡すものとします。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'special_3', group: 'special', title: '公簿売買', text: '【公簿売買】本物件は登記簿の面積による売買とし、実測面積との間に差があっても売買代金の精算は行いません。', types: ['土地', '戸建'], on: false },
+  { id: 'special_4', group: 'special', title: '保有書類', text: '【保有書類】売主は、本物件に関して現に保有している書類のみを、引渡しと同時に買主に引き渡すものとします。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'special_5', group: 'special', title: '抵当権等の抹消', text: '【抵当権等の抹消】売主は、本物件に設定されている抵当権等を買主から受け取る残代金で完済し、所有権移転登記と同時に抹消登記の申請を行うものとします。', types: ['土地', '戸建', 'マンション'], on: true },
+  { id: 'special_6', group: 'special', title: '契約不適合責任の免責', text: '【契約不適合責任の免責】売主は、本物件の契約不適合について責任を負わないものとします。ただし、売主が知りながら告げなかった事実については、この限りではありません。', types: ['土地', '戸建', 'マンション'], on: false },
+  { id: 'special_7', group: 'special', title: '司法書士の選任', text: '【司法書士の選任】本契約に関する登記手続は、買主の指定する司法書士に依頼するものとします。', types: ['土地', '戸建', 'マンション'], on: false },
+]
 const MAX_FILE_COUNT = 8
 const MAX_IMAGE_EDGE = 2000
 const PDF_CONVERT_THRESHOLD_BYTES = 1000000
@@ -298,6 +320,12 @@ export default function ProDocsPage() {
   const [companySaveMessage, setCompanySaveMessage] = useState('')
   // 表紙の「説明をする宅建士」（companyProfile.agents の番号）
   const [selectedAgentIndex, setSelectedAgentIndex] = useState(0)
+  // 「Ⅲ その他の事項」の文例集。localStorage に保存して次回読み込む
+  const [phrases, setPhrases] = useState(() => DEFAULT_PHRASES.map(p => Object.assign({}, p, { types: p.types.slice() })))
+  const [phrasesOpen, setPhrasesOpen] = useState(false)
+  const [editingPhraseId, setEditingPhraseId] = useState(null)
+  const [phrasesMessage, setPhrasesMessage] = useState('')
+  const [phrasesResetConfirm, setPhrasesResetConfirm] = useState(false)
 
   const fileInputRef = useRef(null)
   const addFileInputRef = useRef(null)
@@ -335,6 +363,27 @@ export default function ProDocsPage() {
       mounted = false
       subscription.unsubscribe()
     }
+  }, [])
+
+  // 保存済みの文例を読み込む（保存データがなければ初期文例のまま）
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(PHRASES_KEY)
+      if (raw) {
+        const saved = JSON.parse(raw)
+        if (saved && Array.isArray(saved.phrases)) {
+          const list = saved.phrases.filter(p => p && typeof p === 'object' && typeof p.id === 'string')
+          setPhrases(list.map(p => ({
+            id: p.id,
+            group: p.group === 'special' ? 'special' : 'others',
+            title: typeof p.title === 'string' ? p.title : '',
+            text: typeof p.text === 'string' ? p.text : '',
+            types: Array.isArray(p.types) ? p.types.filter(t => PHRASE_TYPES.indexOf(t) !== -1) : [],
+            on: p.on === true,
+          })))
+        }
+      }
+    } catch (e) { }
   }, [])
 
   // 保存済みの自社情報を読み込む
@@ -621,8 +670,8 @@ export default function ProDocsPage() {
         URL.revokeObjectURL(url)
         setExportResult({
           written: data.written || 0,
-          // 表紙（cover）の未入力は「書類から判定できなかった」件数に含めない
-          skipped: Array.isArray(data.skipped) ? data.skipped.filter(s => !s || s.category !== 'cover').length : 0,
+          // 表紙（cover）・その他の事項（others）の未入力は「書類から判定できなかった」件数に含めない
+          skipped: Array.isArray(data.skipped) ? data.skipped.filter(s => !s || (s.category !== 'cover' && s.category !== 'others')).length : 0,
         })
         setExportLoading(false)
       })
@@ -766,7 +815,161 @@ export default function ProDocsPage() {
     }
     base.cover = cover
 
+    // Ⅲ その他の事項（文例集で選んだ文章）。選んだ文例がなければ入れない
+    const othersText = buildPhraseText()
+    if (othersText !== '') {
+      base.others = { text: othersText }
+    }
+
     return base
+  }
+
+  // 今の物件種別が対象で、選ばれている文例
+  const getActivePhrases = (group) => {
+    return phrases.filter(p => p.group === group && p.on === true && p.types.indexOf(propertyType) !== -1 && p.text.trim() !== '')
+  }
+
+  // 転記用の文章：その他の事項を番号付きで並べ、特約条項があれば見出しを付けて続け、最後に「以下余白」
+  const buildPhraseText = () => {
+    const othersList = getActivePhrases('others')
+    const specialList = getActivePhrases('special')
+    if (othersList.length === 0 && specialList.length === 0) return ''
+    const blocks = []
+    if (othersList.length > 0) {
+      blocks.push(othersList.map((p, i) => (i + 1) + '. ' + p.text.trim()).join('\n'))
+    }
+    if (specialList.length > 0) {
+      blocks.push('【売買契約特約条項】\n' + specialList.map((p, i) => (i + 1) + '. ' + p.text.trim()).join('\n'))
+    }
+    return blocks.join('\n\n') + '\n以下余白'
+  }
+
+  const updatePhrase = (id, patch) => {
+    setPhrasesMessage('')
+    setPhrases(prev => prev.map(p => (p.id === id ? Object.assign({}, p, patch) : p)))
+  }
+
+  const togglePhraseType = (id, type) => {
+    setPhrasesMessage('')
+    setPhrases(prev => prev.map(p => {
+      if (p.id !== id) return p
+      const types = p.types.indexOf(type) !== -1 ? p.types.filter(t => t !== type) : p.types.concat([type])
+      return Object.assign({}, p, { types: types })
+    }))
+  }
+
+  const removePhrase = (id) => {
+    setPhrasesMessage('')
+    setPhrases(prev => prev.filter(p => p.id !== id))
+    if (editingPhraseId === id) setEditingPhraseId(null)
+  }
+
+  // 新しい文例は、今の物件種別だけを対象にし、選んだ状態・編集中で追加する
+  const addPhrase = (group) => {
+    const id = group + '_' + Date.now()
+    setPhrasesMessage('')
+    setPhrases(prev => prev.concat([{ id: id, group: group, title: '', text: '', types: propertyType ? [propertyType] : [], on: true }]))
+    setEditingPhraseId(id)
+  }
+
+  const savePhrases = () => {
+    try {
+      localStorage.setItem(PHRASES_KEY, JSON.stringify({ phrases: phrases }))
+      setPhrasesMessage('保存しました')
+    } catch (e) {
+      setPhrasesMessage('保存できませんでした（ブラウザの設定を確認してください）')
+    }
+  }
+
+  // 1回目は確認の文言を出し、2回目で初期文例に戻す
+  const resetPhrases = () => {
+    if (!phrasesResetConfirm) {
+      setPhrasesResetConfirm(true)
+      setPhrasesMessage('')
+      return
+    }
+    setPhrases(DEFAULT_PHRASES.map(p => Object.assign({}, p, { types: p.types.slice() })))
+    setEditingPhraseId(null)
+    setPhrasesResetConfirm(false)
+    setPhrasesMessage('初期文例に戻しました（「保存」を押すと次回もこの内容になります）')
+  }
+
+  const renderPhraseGroup = (group, heading) => {
+    const list = phrases.filter(p => p.group === group && p.types.indexOf(propertyType) !== -1)
+    return (
+      <div style={{ marginBottom: '16px' }}>
+        <div style={{ fontSize: '13px', fontWeight: '500', color: '#E2E8F0', marginBottom: '8px' }}>{heading}</div>
+        {list.length === 0 ? (
+          <div style={{ fontSize: '12px', color: '#64748B', marginBottom: '8px' }}>この物件種別の文例はありません</div>
+        ) : null}
+        {list.map(p => (
+          <div key={p.id} style={{ border: '1px solid #1E293B', borderRadius: '8px', padding: '10px 12px', marginBottom: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
+              <input
+                type="checkbox"
+                checked={p.on === true}
+                onChange={() => updatePhrase(p.id, { on: !p.on })}
+                style={{ fontSize: '16px', width: '18px', height: '18px', marginTop: '2px', accentColor: '#c9a84c', cursor: 'pointer', flexShrink: 0 }}
+              />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: '13px', color: '#E2E8F0' }}>{p.title || '（タイトルなし）'}</div>
+                <div style={{ fontSize: '12px', color: '#64748B', marginTop: '2px', wordBreak: 'break-all' }}>
+                  {p.text.length > 40 ? p.text.slice(0, 40) + '…' : p.text}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                <button
+                  onClick={() => setEditingPhraseId(editingPhraseId === p.id ? null : p.id)}
+                  style={{ background: 'transparent', border: '1px solid #334155', color: '#94A3B8', padding: '4px 10px', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: '400' }}
+                >
+                  {editingPhraseId === p.id ? '閉じる' : '編集'}
+                </button>
+                <button
+                  onClick={() => removePhrase(p.id)}
+                  style={{ background: 'transparent', border: '1px solid #7F1D1D', color: '#EF4444', padding: '4px 10px', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: '400' }}
+                >
+                  削除
+                </button>
+              </div>
+            </div>
+            {editingPhraseId === p.id ? (
+              <div style={{ marginTop: '12px' }}>
+                {renderCoverText('タイトル', p.title, (text) => updatePhrase(p.id, { title: text }))}
+                <div style={{ marginBottom: '12px' }}>
+                  <div style={coverLabelStyle}>本文</div>
+                  <textarea
+                    rows={4}
+                    value={p.text}
+                    onChange={e => updatePhrase(p.id, { text: e.target.value })}
+                    style={Object.assign({}, coverInputStyle, { resize: 'vertical', fontFamily: 'inherit', lineHeight: '1.6' })}
+                  />
+                </div>
+                <div style={coverLabelStyle}>対象の物件種別</div>
+                <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+                  {PHRASE_TYPES.map(t => (
+                    <label key={t} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: '#E2E8F0', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={p.types.indexOf(t) !== -1}
+                        onChange={() => togglePhraseType(p.id, t)}
+                        style={{ fontSize: '16px', width: '16px', height: '16px', accentColor: '#c9a84c', cursor: 'pointer' }}
+                      />
+                      {t}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ))}
+        <button
+          onClick={() => addPhrase(group)}
+          style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '10px', width: '100%', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: '400' }}
+        >
+          文例を追加
+        </button>
+      </div>
+    )
   }
 
   // rights の値を文字列で返す。手入力（manualEdits.rights）があればそれを優先し、
@@ -1663,6 +1866,54 @@ export default function ProDocsPage() {
                         </button>
                         {companySaveMessage ? (
                           <div style={{ fontSize: '12px', color: companySaveMessage === '保存しました' ? '#4ade80' : '#EF4444', marginTop: '8px' }}>{companySaveMessage}</div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div style={{ background: '#0D1117', border: '1px solid #1E293B', borderRadius: '8px', marginTop: '12px' }}>
+                    <button
+                      onClick={() => { setPhrasesOpen(!phrasesOpen); setPhrasesResetConfirm(false) }}
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', background: 'transparent', border: 'none', color: '#E2E8F0', padding: '12px 16px', cursor: 'pointer', fontSize: '13px', fontWeight: '400', textAlign: 'left' }}
+                    >
+                      <span>その他の事項（文例集）</span>
+                      {phrasesOpen ? <ChevronUp size={16} color="#64748B" /> : <ChevronDown size={16} color="#64748B" />}
+                    </button>
+                    {phrasesOpen ? (
+                      <div style={{ padding: '0 16px 16px' }}>
+                        {renderPhraseGroup('others', 'その他の事項')}
+                        {renderPhraseGroup('special', '売買契約特約条項')}
+
+                        <div style={{ fontSize: '12px', color: '#94A3B8', marginBottom: '4px' }}>
+                          {'転記される文字数：' + buildPhraseText().length + '文字'}
+                        </div>
+                        {buildPhraseText().length > PHRASE_LIMIT ? (
+                          <div style={{ fontSize: '12px', color: '#FACC15', marginBottom: '8px' }}>
+                            Excelの欄に収まらない可能性があります。印刷前に行の高さを広げるか、別紙にしてください
+                          </div>
+                        ) : null}
+
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px' }}>
+                          <button
+                            onClick={savePhrases}
+                            style={{ background: '#c9a84c', color: '#0A0F1E', padding: '8px 20px', borderRadius: '6px', border: 'none', cursor: 'pointer', fontSize: '13px', fontWeight: '500' }}
+                          >
+                            保存
+                          </button>
+                          <button
+                            onClick={resetPhrases}
+                            style={{ background: 'transparent', border: '1px solid #334155', color: phrasesResetConfirm ? '#FACC15' : '#94A3B8', padding: '8px 16px', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: '400' }}
+                          >
+                            {phrasesResetConfirm ? 'もう一度押すと初期文例に戻します' : '初期文例に戻す'}
+                          </button>
+                        </div>
+                        {phrasesResetConfirm ? (
+                          <div style={{ fontSize: '12px', color: '#FACC15', marginTop: '8px' }}>
+                            追加・編集した文例はすべて消えます。よろしければもう一度「初期文例に戻す」を押してください。
+                          </div>
+                        ) : null}
+                        {phrasesMessage ? (
+                          <div style={{ fontSize: '12px', color: phrasesMessage === '保存しました' ? '#4ade80' : phrasesMessage.indexOf('できませんでした') !== -1 ? '#EF4444' : '#94A3B8', marginTop: '8px' }}>{phrasesMessage}</div>
                         ) : null}
                       </div>
                     ) : null}
