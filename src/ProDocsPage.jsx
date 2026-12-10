@@ -120,9 +120,21 @@ function processLargePdf(file) {
             ctx.fillStyle = '#FFFFFF'
             ctx.fillRect(0, 0, canvas.width, canvas.height)
             return page.render({ canvas: canvas, viewport: viewport, background: '#FFFFFF' }).promise.then(() => {
-              let data = base64Part(canvas.toDataURL('image/jpeg', PAGE_JPEG_QUALITY))
+              // 横倒しでスキャンされたページを縦向きに直す（重説・登記簿は縦長の書式のため、横長のページだけ左に90°回す）
+              let source = canvas
+              if (canvas.width > canvas.height) {
+                const rotated = document.createElement('canvas')
+                rotated.width = canvas.height
+                rotated.height = canvas.width
+                const rctx = rotated.getContext('2d')
+                rctx.translate(0, rotated.height)
+                rctx.rotate(-Math.PI / 2)
+                rctx.drawImage(canvas, 0, 0)
+                source = rotated
+              }
+              let data = base64Part(source.toDataURL('image/jpeg', PAGE_JPEG_QUALITY))
               if (Math.round(data.length * 0.75) > PAGE_MAX_BYTES) {
-                data = base64Part(canvas.toDataURL('image/jpeg', PAGE_JPEG_QUALITY_LOW))
+                data = base64Part(source.toDataURL('image/jpeg', PAGE_JPEG_QUALITY_LOW))
               }
               totalBytes = totalBytes + Math.round(data.length * 0.75)
               pages.push({ data: data, mediaType: 'image/jpeg' })
