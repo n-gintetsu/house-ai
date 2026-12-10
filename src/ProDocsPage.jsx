@@ -131,7 +131,11 @@ function processLargePdf(file) {
           })
       }
       return chain.then(() => {
-        doc.destroy()
+        if (doc.loadingTask && typeof doc.loadingTask.destroy === 'function') {
+          doc.loadingTask.destroy()
+        } else if (typeof doc.destroy === 'function') {
+          doc.destroy()
+        }
         return {
           name: file.name,
           mediaType: 'application/pdf',
