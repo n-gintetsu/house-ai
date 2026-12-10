@@ -14,6 +14,9 @@ const COMPANY_FIELDS = [
   { key: 'license_authority', label: '免許権者（例: 埼玉県知事）' },
   { key: 'license_renewal', label: '更新回数' },
   { key: 'license_number', label: '免許番号' },
+]
+// 宅建士の項目（複数登録できる。key は Excel マップの cover の項目名と同じ）
+const AGENT_FIELDS = [
   { key: 'agent_name', label: '宅建士の氏名' },
   { key: 'agent_reg_pref', label: '登録番号（都道府県）' },
   { key: 'agent_reg_number', label: '登録番号（番号）' },
@@ -293,6 +296,8 @@ export default function ProDocsPage() {
   const [companyProfile, setCompanyProfile] = useState({})
   const [companyOpen, setCompanyOpen] = useState(false)
   const [companySaveMessage, setCompanySaveMessage] = useState('')
+  // 表紙の「説明をする宅建士」（companyProfile.agents の番号）
+  const [selectedAgentIndex, setSelectedAgentIndex] = useState(0)
 
   const fileInputRef = useRef(null)
   const addFileInputRef = useRef(null)
@@ -338,7 +343,28 @@ export default function ProDocsPage() {
       const raw = localStorage.getItem(COMPANY_PROFILE_KEY)
       if (raw) {
         const saved = JSON.parse(raw)
-        if (saved && typeof saved === 'object') setCompanyProfile(saved)
+        if (saved && typeof saved === 'object') {
+          const profile = Object.assign({}, saved)
+          // 従来の形式（宅建士1人分の項目を直接持つ）は agents の1人目に移す
+          if (!Array.isArray(profile.agents)) {
+            const legacy = {}
+            let hasLegacy = false
+            for (const f of AGENT_FIELDS) {
+              if (typeof profile[f.key] === 'string' && profile[f.key] !== '') {
+                legacy[f.key] = profile[f.key]
+                hasLegacy = true
+              }
+              delete profile[f.key]
+            }
+            profile.agents = hasLegacy ? [legacy] : []
+          }
+          const selected = Number(profile.selected_agent)
+          delete profile.selected_agent
+          setCompanyProfile(profile)
+          if (Number.isInteger(selected) && selected >= 0 && selected < profile.agents.length) {
+            setSelectedAgentIndex(selected)
+          }
+        }
       }
     } catch (e) { }
   }, [])
@@ -726,6 +752,12 @@ export default function ProDocsPage() {
     for (const f of COMPANY_FIELDS) {
       putCover(f.key, companyProfile[f.key] || '')
     }
+    putCover('guarantee_branch', companyProfile.guarantee_branch || '')
+    // 選んだ宅建士の項目を入れる
+    const selectedAgent = getSelectedAgent()
+    for (const f of AGENT_FIELDS) {
+      putCover(f.key, selectedAgent[f.key] || '')
+    }
     // 売主の氏名が登記の所有者と同じときだけ「同じ」にチェックする
     const normName = (text) => String(text || '').replace(/[\s　]/g, '')
     const ownerName = normName(getAiRightsValue('owner_name'))
@@ -767,9 +799,67 @@ export default function ProDocsPage() {
     setCompanyProfile(prev => Object.assign({}, prev, { [key]: text }))
   }
 
+  const getAgents = () => {
+    return Array.isArray(companyProfile.agents) ? companyProfile.agents : []
+  }
+
+  // 選んだ宅建士（範囲外なら1人目、未登録なら空）
+  const getSelectedAgent = () => {
+    const agents = getAgents()
+    if (agents.length === 0) return {}
+    const index = selectedAgentIndex < agents.length ? selectedAgentIndex : 0
+    return agents[index] || {}
+  }
+
+  const updateAgentField = (index, key, text) => {
+    setCompanySaveMessage('')
+    setCompanyProfile(prev => {
+      const agents = Array.isArray(prev.agents) ? prev.agents.slice() : []
+      agents[index] = Object.assign({}, agents[index] || {}, { [key]: text })
+      return Object.assign({}, prev, { agents: agents })
+    })
+  }
+
+  const addAgent = () => {
+    setCompanySaveMessage('')
+    setCompanyProfile(prev => {
+      const agents = Array.isArray(prev.agents) ? prev.agents.slice() : []
+      agents.push({})
+      return Object.assign({}, prev, { agents: agents })
+    })
+  }
+
+  const removeAgent = (index) => {
+    setCompanySaveMessage('')
+    setCompanyProfile(prev => {
+      const agents = Array.isArray(prev.agents) ? prev.agents.slice() : []
+      agents.splice(index, 1)
+      return Object.assign({}, prev, { agents: agents })
+    })
+    // 選択中の宅建士の番号を、削除後の並びに合わせる
+    if (index < selectedAgentIndex) {
+      setSelectedAgentIndex(selectedAgentIndex - 1)
+    } else if (index === selectedAgentIndex) {
+      setSelectedAgentIndex(0)
+    }
+  }
+
+  // 説明をする宅建士を選んだら、その番号だけを保存済みの自社情報に書き足す
+  const selectAgent = (index) => {
+    setSelectedAgentIndex(index)
+    try {
+      const raw = localStorage.getItem(COMPANY_PROFILE_KEY)
+      const saved = raw ? JSON.parse(raw) : {}
+      const next = saved && typeof saved === 'object' ? saved : {}
+      next.selected_agent = index
+      localStorage.setItem(COMPANY_PROFILE_KEY, JSON.stringify(next))
+    } catch (e) { }
+  }
+
   const saveCompanyProfile = () => {
     try {
-      localStorage.setItem(COMPANY_PROFILE_KEY, JSON.stringify(companyProfile))
+      const toSave = Object.assign({}, companyProfile, { selected_agent: selectedAgentIndex })
+      localStorage.setItem(COMPANY_PROFILE_KEY, JSON.stringify(toSave))
       setCompanySaveMessage('保存しました')
     } catch (e) {
       setCompanySaveMessage('保存できませんでした（ブラウザの設定を確認してください）')
@@ -1496,6 +1586,22 @@ export default function ProDocsPage() {
                   {propertyType === '戸建' ? renderCoverSelect('建物の種類', coverBuildingKind, setCoverBuildingKind, ['土地付建物', '借地権付建物']) : null}
                   {renderCoverText('売主の住所', currentSellerAddress(), setCoverSellerAddress, '登記簿の所有者の住所が自動で入ります')}
                   {renderCoverText('売主の氏名', currentSellerName(), setCoverSellerName, '登記簿の所有者の氏名が自動で入ります')}
+                  <div style={{ marginBottom: '12px' }}>
+                    <div style={coverLabelStyle}>説明をする宅建士</div>
+                    {getAgents().length > 0 ? (
+                      <select
+                        value={String(selectedAgentIndex < getAgents().length ? selectedAgentIndex : 0)}
+                        onChange={e => selectAgent(Number(e.target.value))}
+                        style={coverInputStyle}
+                      >
+                        {getAgents().map((agent, i) => (
+                          <option key={i} value={String(i)}>{agent && agent.agent_name ? agent.agent_name : '宅建士' + (i + 1) + '（氏名未入力）'}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <div style={{ fontSize: '12px', color: '#64748B' }}>下の自社情報で宅建士を登録してください</div>
+                    )}
+                  </div>
 
                   <div style={{ background: '#0D1117', border: '1px solid #1E293B', borderRadius: '8px', marginTop: '4px' }}>
                     <button
@@ -1512,6 +1618,43 @@ export default function ProDocsPage() {
                             {renderCoverText(f.label, companyProfile[f.key] || '', (text) => updateCompanyField(f.key, text))}
                           </div>
                         ))}
+                        <div style={{ marginBottom: '12px' }}>
+                          <div style={coverLabelStyle}>保証協会の所属地方本部（名称と所在地）</div>
+                          <textarea
+                            rows={3}
+                            value={companyProfile.guarantee_branch || ''}
+                            onChange={e => updateCompanyField('guarantee_branch', e.target.value)}
+                            placeholder={'例：公益社団法人 全国宅地建物取引業保証協会 埼玉本部\n埼玉県さいたま市浦和区東高砂町6番15号'}
+                            style={Object.assign({}, coverInputStyle, { resize: 'vertical', fontFamily: 'inherit', lineHeight: '1.6' })}
+                          />
+                        </div>
+
+                        <div style={{ fontSize: '13px', fontWeight: '500', color: '#E2E8F0', marginTop: '8px', marginBottom: '12px' }}>宅建士</div>
+                        {getAgents().map((agent, i) => (
+                          <div key={i} style={{ border: '1px solid #1E293B', borderRadius: '8px', padding: '12px', marginBottom: '12px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                              <span style={{ fontSize: '12px', color: '#94A3B8' }}>{'宅建士' + (i + 1)}</span>
+                              <button
+                                onClick={() => removeAgent(i)}
+                                style={{ background: 'transparent', border: '1px solid #7F1D1D', color: '#EF4444', padding: '4px 12px', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: '400' }}
+                              >
+                                削除
+                              </button>
+                            </div>
+                            {AGENT_FIELDS.map(f => (
+                              <div key={f.key}>
+                                {renderCoverText(f.label, (agent && agent[f.key]) || '', (text) => updateAgentField(i, f.key, text))}
+                              </div>
+                            ))}
+                          </div>
+                        ))}
+                        <button
+                          onClick={addAgent}
+                          style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '10px', width: '100%', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: '400', marginBottom: '12px' }}
+                        >
+                          宅建士を追加
+                        </button>
+
                         <button
                           onClick={saveCompanyProfile}
                           style={{ background: '#c9a84c', color: '#0A0F1E', padding: '8px 20px', borderRadius: '6px', border: 'none', cursor: 'pointer', fontSize: '13px', fontWeight: '500' }}
