@@ -3,9 +3,14 @@ import { ChevronUp, ChevronDown, ArrowLeft } from 'lucide-react'
 import { GROUPS } from '../lib/juusetsu-schema.js'
 import { supabase } from './supabaseClient'
 
-const MAX_TOTAL_FILE_BYTES = 2500000
+const MAX_TOTAL_FILE_BYTES = 3200000
 const MAX_FILE_COUNT = 8
 const MAX_IMAGE_EDGE = 2000
+const PDF_CONVERT_THRESHOLD_BYTES = 1000000
+const PAGE_IMAGE_EDGE = 1568
+const PAGE_JPEG_QUALITY = 0.6
+const PAGE_JPEG_QUALITY_LOW = 0.45
+const PAGE_MAX_BYTES = 180000
 
 function readAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -82,6 +87,65 @@ function processPdf(file) {
   })
 }
 
+// pdf.js は大きいので、必要になったときだけ読み込む
+function loadPdfjs() {
+  return Promise.all([
+    import('pdfjs-dist'),
+    import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+  ]).then(([pdfjs, worker]) => {
+    pdfjs.GlobalWorkerOptions.workerSrc = worker.default
+    return pdfjs
+  })
+}
+
+// 大きなPDFは、ページごとにJPEG画像へ変換して送る
+function processLargePdf(file) {
+  return Promise.all([loadPdfjs(), file.arrayBuffer()])
+    .then(([pdfjs, buffer]) => pdfjs.getDocument({ data: new Uint8Array(buffer) }).promise)
+    .then(doc => {
+      const pages = []
+      let totalBytes = 0
+      let chain = Promise.resolve()
+      for (let n = 1; n <= doc.numPages; n++) {
+        chain = chain
+          .then(() => doc.getPage(n))
+          .then(page => {
+            const base = page.getViewport({ scale: 1 })
+            const longEdge = base.width > base.height ? base.width : base.height
+            const viewport = page.getViewport({ scale: PAGE_IMAGE_EDGE / longEdge })
+            const canvas = document.createElement('canvas')
+            canvas.width = Math.round(viewport.width)
+            canvas.height = Math.round(viewport.height)
+            const ctx = canvas.getContext('2d')
+            ctx.fillStyle = '#FFFFFF'
+            ctx.fillRect(0, 0, canvas.width, canvas.height)
+            return page.render({ canvas: canvas, viewport: viewport, background: '#FFFFFF' }).promise.then(() => {
+              let data = base64Part(canvas.toDataURL('image/jpeg', PAGE_JPEG_QUALITY))
+              if (Math.round(data.length * 0.75) > PAGE_MAX_BYTES) {
+                data = base64Part(canvas.toDataURL('image/jpeg', PAGE_JPEG_QUALITY_LOW))
+              }
+              totalBytes = totalBytes + Math.round(data.length * 0.75)
+              pages.push({ data: data, mediaType: 'image/jpeg' })
+              page.cleanup()
+            })
+          })
+      }
+      return chain.then(() => {
+        doc.destroy()
+        return {
+          name: file.name,
+          mediaType: 'application/pdf',
+          data: '',
+          pages: pages,
+          bytes: totalBytes,
+        }
+      })
+    })
+    .catch(() => {
+      throw new Error('PDFの画像化に失敗しました。必要なページだけを保存し直して添付してください')
+    })
+}
+
 function processFile(file) {
   const type = (file.type || '').toLowerCase()
   const name = (file.name || '').toLowerCase()
@@ -89,7 +153,7 @@ function processFile(file) {
     return Promise.reject(new Error('HEIC形式は対応していません。PNGまたはJPEGで保存し直してください'))
   }
   if (type === 'application/pdf' || name.endsWith('.pdf')) {
-    return processPdf(file)
+    return file.size > PDF_CONVERT_THRESHOLD_BYTES ? processLargePdf(file) : processPdf(file)
   }
   if (type === 'image/jpeg' || type === 'image/png' || type === 'image/webp') {
     return processImage(file)
@@ -288,7 +352,17 @@ export default function ProDocsPage() {
     }
 
     // 選択時に変換済みなのでそのまま送る（bytes は送らない）
-    const encoded = pdfs.map(f => ({ name: f.name, data: f.data, mediaType: f.mediaType }))
+    // 画像化したPDFはページごとに展開する
+    const encoded = []
+    for (const f of pdfs) {
+      if (Array.isArray(f.pages)) {
+        f.pages.forEach((p, i) => {
+          encoded.push({ name: f.name + '（' + (i + 1) + 'ページ目）', data: p.data, mediaType: p.mediaType })
+        })
+      } else {
+        encoded.push({ name: f.name, data: f.data, mediaType: f.mediaType })
+      }
+    }
 
     return Promise.resolve().then(() => {
       let chain = Promise.resolve()
@@ -363,7 +437,7 @@ export default function ProDocsPage() {
               totalSize = totalSize + f.bytes
             }
             if (totalSize > MAX_TOTAL_FILE_BYTES) {
-              errorMessage = '書類の合計サイズが上限（2.5MB）を超えています'
+              errorMessage = '書類の合計サイズが上限（3.2MB）を超えています'
               return null
             }
             accepted = accepted.concat([processed])
@@ -844,7 +918,7 @@ export default function ProDocsPage() {
                     <span style={{ fontSize: '13px', color: '#E2E8F0' }}>
                       {file.name}
                       <span style={{ fontSize: '11px', color: '#64748B', marginLeft: '6px' }}>
-                        {file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
+                        {Array.isArray(file.pages) ? 'PDF（画像化・' + file.pages.length + 'ページ）' : file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
                       </span>
                     </span>
                     <button
@@ -1096,7 +1170,7 @@ export default function ProDocsPage() {
                       <span style={{ fontSize: '13px', color: '#E2E8F0' }}>
                         {file.name}
                         <span style={{ fontSize: '11px', color: '#64748B', marginLeft: '6px' }}>
-                          {file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
+                          {Array.isArray(file.pages) ? 'PDF（画像化・' + file.pages.length + 'ページ）' : file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
                         </span>
                       </span>
                       <button
@@ -1112,7 +1186,7 @@ export default function ProDocsPage() {
                 <div style={{ fontSize: '11px', color: '#475569', marginBottom: '4px' }}>まだ書類はありません</div>
               )}
               <div style={{ fontSize: '11px', color: isOverLimit ? '#EF4444' : '#64748B', marginTop: '4px' }}>
-                合計 {formatMb(totalPdfBytes)} / 2.5MB（{pdfs.length}/{MAX_FILE_COUNT}ファイル）
+                合計 {formatMb(totalPdfBytes)} / 3.2MB（{pdfs.length}/{MAX_FILE_COUNT}ファイル）
               </div>
               {fileError ? (
                 <div style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px' }}>{fileError}</div>

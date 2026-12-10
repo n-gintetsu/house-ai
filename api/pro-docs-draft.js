@@ -11,7 +11,7 @@ const supabaseAdmin = createClient(
 const MODEL = 'claude-sonnet-4-6'
 const MAX_TOKENS = 3000
 const MAX_TOKENS_GROUP = 4000
-const MAX_FILES = 8
+const MAX_FILES = 40
 const ALLOWED_MEDIA_TYPES = [
   'application/pdf',
   'image/jpeg',
@@ -19,7 +19,7 @@ const ALLOWED_MEDIA_TYPES = [
   'image/webp',
   'image/gif',
 ]
-const MAX_TOTAL_BASE64_CHARS = 3400000
+const MAX_TOTAL_BASE64_CHARS = 4300000
 
 // 無料枠。1回の生成は g1〜g5 の5回呼び出しになるため、runId 単位で数える。
 const FREE_LIMIT = Number.isFinite(Number(process.env.JUUSETSU_FREE_LIMIT))
@@ -203,7 +203,7 @@ export default async function handler(req, res) {
   const rawPdfs = Array.isArray(pdfs) ? pdfs : []
 
   if (rawPdfs.length > MAX_FILES) {
-    return res.status(400).json({ error: 'アップロードできる書類は最大8件です' })
+    return res.status(400).json({ error: '書類のページ数が多すぎます（画像化したページを含めて最大40件）' })
   }
 
   // data が文字列でない要素、および許可されていない形式の要素は無視する
