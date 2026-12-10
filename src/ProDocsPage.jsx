@@ -4,6 +4,23 @@ import { GROUPS } from '../lib/juusetsu-schema.js'
 import { supabase } from './supabaseClient'
 
 const MAX_TOTAL_FILE_BYTES = 3200000
+const COMPANY_PROFILE_KEY = 'juusetsu_company_profile_v1'
+// 自社情報の項目（key は Excel マップの cover の項目名と同じ）
+const COMPANY_FIELDS = [
+  { key: 'company_address', label: '主たる事務所所在地' },
+  { key: 'company_tel', label: 'TEL' },
+  { key: 'company_name', label: '商号又は名称' },
+  { key: 'company_representative', label: '代表者の氏名' },
+  { key: 'license_authority', label: '免許権者（例: 埼玉県知事）' },
+  { key: 'license_renewal', label: '更新回数' },
+  { key: 'license_number', label: '免許番号' },
+  { key: 'agent_name', label: '宅建士の氏名' },
+  { key: 'agent_reg_pref', label: '登録番号（都道府県）' },
+  { key: 'agent_reg_number', label: '登録番号（番号）' },
+  { key: 'agent_office_name', label: '業務に従事する事務所名' },
+  { key: 'agent_office_address', label: '事務所所在地' },
+  { key: 'agent_office_tel', label: '事務所TEL' },
+]
 const MAX_FILE_COUNT = 8
 const MAX_IMAGE_EDGE = 2000
 const PDF_CONVERT_THRESHOLD_BYTES = 1000000
@@ -265,6 +282,17 @@ export default function ProDocsPage() {
   // 宅建士の手入力。draft とは別に持ち、作り直しで消えないようにする
   // 形式: { カテゴリkey: { フィールドkey: 文字列 } }
   const [manualEdits, setManualEdits] = useState({})
+  // 表紙の情報（転記用）。売主の住所・氏名は null の間は AI ドラフトの値を使う
+  const [coverExplainDate, setCoverExplainDate] = useState('')
+  const [coverBuyerName, setCoverBuyerName] = useState('')
+  const [coverDealType, setCoverDealType] = useState('媒介')
+  const [coverBuildingKind, setCoverBuildingKind] = useState('土地付建物')
+  const [coverSellerAddress, setCoverSellerAddress] = useState(null)
+  const [coverSellerName, setCoverSellerName] = useState(null)
+  // 自社情報（宅建業者・宅建士）。localStorage に保存して次回読み込む
+  const [companyProfile, setCompanyProfile] = useState({})
+  const [companyOpen, setCompanyOpen] = useState(false)
+  const [companySaveMessage, setCompanySaveMessage] = useState('')
 
   const fileInputRef = useRef(null)
   const addFileInputRef = useRef(null)
@@ -302,6 +330,17 @@ export default function ProDocsPage() {
       mounted = false
       subscription.unsubscribe()
     }
+  }, [])
+
+  // 保存済みの自社情報を読み込む
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(COMPANY_PROFILE_KEY)
+      if (raw) {
+        const saved = JSON.parse(raw)
+        if (saved && typeof saved === 'object') setCompanyProfile(saved)
+      }
+    } catch (e) { }
   }, [])
 
   // 初回生成とドラフト画面からの再生成で共通利用する。
@@ -556,7 +595,8 @@ export default function ProDocsPage() {
         URL.revokeObjectURL(url)
         setExportResult({
           written: data.written || 0,
-          skipped: Array.isArray(data.skipped) ? data.skipped.length : 0,
+          // 表紙（cover）の未入力は「書類から判定できなかった」件数に含めない
+          skipped: Array.isArray(data.skipped) ? data.skipped.filter(s => !s || s.category !== 'cover').length : 0,
         })
         setExportLoading(false)
       })
@@ -668,7 +708,107 @@ export default function ProDocsPage() {
       }
       base[categoryKey] = section
     }
+
+    // 表紙（cover）。空の項目は入れない
+    const cover = {}
+    const putCover = (key, text) => {
+      const t = typeof text === 'string' ? text.trim() : ''
+      if (t !== '') cover[key] = t
+    }
+    putCover('explain_date', coverExplainDate)
+    putCover('buyer_name', coverBuyerName)
+    putCover('deal_type', coverDealType)
+    if (propertyType === '戸建') putCover('building_kind', coverBuildingKind)
+    const sellerName = currentSellerName()
+    putCover('seller_address', currentSellerAddress())
+    putCover('seller_name', sellerName)
+    putCover('seller_name_cover', sellerName)
+    for (const f of COMPANY_FIELDS) {
+      putCover(f.key, companyProfile[f.key] || '')
+    }
+    // 売主の氏名が登記の所有者と同じときだけ「同じ」にチェックする
+    const normName = (text) => String(text || '').replace(/[\s　]/g, '')
+    const ownerName = normName(getAiRightsValue('owner_name'))
+    if (normName(sellerName) !== '' && ownerName !== '' && normName(sellerName) === ownerName) {
+      cover.same_as_owner = '同じ'
+    }
+    base.cover = cover
+
     return base
+  }
+
+  // rights の値を文字列で返す。手入力（manualEdits.rights）があればそれを優先し、
+  // 無ければ AIドラフトの値（{ value, note } の場合は value）を返す
+  const getAiRightsValue = (fieldKey) => {
+    const edits = manualEdits.rights
+    if (edits && typeof edits[fieldKey] === 'string' && edits[fieldKey] !== '') {
+      return edits[fieldKey]
+    }
+    const section = draft ? draft.rights : null
+    const raw = section && typeof section === 'object' ? section[fieldKey] : null
+    if (raw === null || raw === undefined) return ''
+    if (typeof raw === 'object') {
+      const v = raw.value
+      return v === null || v === undefined ? '' : String(v)
+    }
+    return String(raw)
+  }
+
+  // 売主の住所・氏名は、手で入力していない間は AI ドラフトの値を使う
+  const currentSellerAddress = () => {
+    return coverSellerAddress !== null ? coverSellerAddress : getAiRightsValue('owner_address')
+  }
+  const currentSellerName = () => {
+    return coverSellerName !== null ? coverSellerName : getAiRightsValue('owner_name')
+  }
+
+  const updateCompanyField = (key, text) => {
+    setCompanySaveMessage('')
+    setCompanyProfile(prev => Object.assign({}, prev, { [key]: text }))
+  }
+
+  const saveCompanyProfile = () => {
+    try {
+      localStorage.setItem(COMPANY_PROFILE_KEY, JSON.stringify(companyProfile))
+      setCompanySaveMessage('保存しました')
+    } catch (e) {
+      setCompanySaveMessage('保存できませんでした（ブラウザの設定を確認してください）')
+    }
+  }
+
+  const coverInputStyle = { fontSize: '16px', background: '#111827', border: '1px solid #1E293B', color: '#E2E8F0', padding: '12px 16px', borderRadius: '8px', width: '100%', boxSizing: 'border-box', outline: 'none' }
+  const coverLabelStyle = { fontSize: '12px', color: '#94A3B8', marginBottom: '6px' }
+
+  const renderCoverText = (label, value, onChange, placeholder) => {
+    return (
+      <div style={{ marginBottom: '12px' }}>
+        <div style={coverLabelStyle}>{label}</div>
+        <input
+          type="text"
+          value={value}
+          onChange={e => onChange(e.target.value)}
+          placeholder={placeholder || ''}
+          style={coverInputStyle}
+        />
+      </div>
+    )
+  }
+
+  const renderCoverSelect = (label, value, onChange, options) => {
+    return (
+      <div style={{ marginBottom: '12px' }}>
+        <div style={coverLabelStyle}>{label}</div>
+        <select
+          value={value}
+          onChange={e => onChange(e.target.value)}
+          style={coverInputStyle}
+        >
+          {options.map(o => (
+            <option key={o} value={o}>{o}</option>
+          ))}
+        </select>
+      </div>
+    )
   }
 
   let manualEditCount = 0
@@ -710,7 +850,7 @@ export default function ProDocsPage() {
       return (
         <div>
           {typeof selected === 'string' && selected !== '' ? (
-            <div style={{ fontSize: '14px', color: '#E2E8F0' }}>{optionLabel(options, selected)}</div>
+            <div style={{ fontSize: '14px', color: '#E2E8F0', whiteSpace: 'pre-wrap' }}>{optionLabel(options, selected)}</div>
           ) : (
             <div style={{ fontSize: '14px', color: '#64748B' }}>判定不可</div>
           )}
@@ -721,7 +861,7 @@ export default function ProDocsPage() {
       )
     }
     if (value !== null && value !== undefined && value !== '') {
-      return <div style={{ fontSize: '14px', color: '#E2E8F0' }}>{value}</div>
+      return <div style={{ fontSize: '14px', color: '#E2E8F0', whiteSpace: 'pre-wrap' }}>{value}</div>
     }
     return <div style={{ fontSize: '14px', color: '#475569' }}>生成中...</div>
   }
@@ -1339,6 +1479,52 @@ export default function ProDocsPage() {
                     Excelファイルを選択
                   </button>
                 )}
+
+                <div style={{ marginTop: '16px', marginBottom: '16px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: '500', color: '#E2E8F0', marginBottom: '12px' }}>表紙の情報</div>
+                  <div style={{ marginBottom: '12px' }}>
+                    <div style={coverLabelStyle}>説明日</div>
+                    <input
+                      type="date"
+                      value={coverExplainDate}
+                      onChange={e => setCoverExplainDate(e.target.value)}
+                      style={Object.assign({}, coverInputStyle, { colorScheme: 'dark' })}
+                    />
+                  </div>
+                  {renderCoverText('買主の氏名', coverBuyerName, setCoverBuyerName, '例：山田 太郎')}
+                  {renderCoverSelect('取引態様', coverDealType, setCoverDealType, ['媒介', '代理', '売主'])}
+                  {propertyType === '戸建' ? renderCoverSelect('建物の種類', coverBuildingKind, setCoverBuildingKind, ['土地付建物', '借地権付建物']) : null}
+                  {renderCoverText('売主の住所', currentSellerAddress(), setCoverSellerAddress, '登記簿の所有者の住所が自動で入ります')}
+                  {renderCoverText('売主の氏名', currentSellerName(), setCoverSellerName, '登記簿の所有者の氏名が自動で入ります')}
+
+                  <div style={{ background: '#0D1117', border: '1px solid #1E293B', borderRadius: '8px', marginTop: '4px' }}>
+                    <button
+                      onClick={() => setCompanyOpen(!companyOpen)}
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', background: 'transparent', border: 'none', color: '#E2E8F0', padding: '12px 16px', cursor: 'pointer', fontSize: '13px', fontWeight: '400', textAlign: 'left' }}
+                    >
+                      <span>自社情報（一度保存すれば次回から自動で入ります）</span>
+                      {companyOpen ? <ChevronUp size={16} color="#64748B" /> : <ChevronDown size={16} color="#64748B" />}
+                    </button>
+                    {companyOpen ? (
+                      <div style={{ padding: '0 16px 16px' }}>
+                        {COMPANY_FIELDS.map(f => (
+                          <div key={f.key}>
+                            {renderCoverText(f.label, companyProfile[f.key] || '', (text) => updateCompanyField(f.key, text))}
+                          </div>
+                        ))}
+                        <button
+                          onClick={saveCompanyProfile}
+                          style={{ background: '#c9a84c', color: '#0A0F1E', padding: '8px 20px', borderRadius: '6px', border: 'none', cursor: 'pointer', fontSize: '13px', fontWeight: '500' }}
+                        >
+                          保存
+                        </button>
+                        {companySaveMessage ? (
+                          <div style={{ fontSize: '12px', color: companySaveMessage === '保存しました' ? '#4ade80' : '#EF4444', marginTop: '8px' }}>{companySaveMessage}</div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
 
                 <button
                   onClick={handleExport}
