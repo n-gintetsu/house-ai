@@ -847,10 +847,15 @@ export default function ProDocsPage() {
         a.click()
         document.body.removeChild(a)
         URL.revokeObjectURL(url)
+        const skippedList = Array.isArray(data.skipped) ? data.skipped : []
+        // 用途地域から斜線制限を自動で書けなかった理由（件数には含めず、注意書きで知らせる）
+        const slopeReasons = skippedList.filter(s => s && s.field === 'height_slope').map(s => s.reason)
         setExportResult({
           written: data.written || 0,
-          // 表紙（cover）・その他の事項（others）・添付書類（attachments）の未入力は「書類から判定できなかった」件数に含めない
-          skipped: Array.isArray(data.skipped) ? data.skipped.filter(s => !s || (s.category !== 'cover' && s.category !== 'others' && s.category !== 'attachments')).length : 0,
+          // 表紙（cover）・その他の事項（others）・添付書類（attachments）・斜線制限（height_slope）の未入力は「書類から判定できなかった」件数に含めない
+          skipped: skippedList.filter(s => !s || (s.category !== 'cover' && s.category !== 'others' && s.category !== 'attachments' && s.field !== 'height_slope')).length,
+          slopeNotApplicable: slopeReasons.indexOf('not_applicable') !== -1,
+          slopeNorthNeedsCheck: slopeReasons.indexOf('north_needs_check') !== -1,
         })
         setExportLoading(false)
       })
@@ -1730,6 +1735,7 @@ export default function ProDocsPage() {
                 setCoverBuyerName('')
                 setCoverSellerAddress(null)
                 setCoverSellerName(null)
+                setExportResult(null)
                 setLogIndex(0)
                 setScreen('analyzing')
               }
@@ -2273,6 +2279,18 @@ export default function ProDocsPage() {
                         ログインする
                       </button>
                     ) : null}
+                  </div>
+                ) : null}
+
+                {exportResult && exportResult.slopeNotApplicable ? (
+                  <div style={{ background: '#1c1007', border: '1px solid #92400e', color: '#fbbf24', padding: '8px 12px', borderRadius: '6px', fontSize: '12px', marginTop: '10px' }}>
+                    用途地域が2つ以上・指定なし等のため、道路斜線・隣地斜線・北側斜線は自動で判定していません。空欄になっているので、宅建士が確認して記入してください。
+                  </div>
+                ) : null}
+
+                {exportResult && exportResult.slopeNorthNeedsCheck ? (
+                  <div style={{ background: '#1c1007', border: '1px solid #92400e', color: '#fbbf24', padding: '8px 12px', borderRadius: '6px', fontSize: '12px', marginTop: '10px' }}>
+                    中高層住居専用地域のため、北側斜線は日影規制の有無によって変わります。空欄になっているので、確認して記入してください。
                   </div>
                 ) : null}
 
