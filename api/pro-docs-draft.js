@@ -20,6 +20,9 @@ const ALLOWED_MEDIA_TYPES = [
   'image/gif',
 ]
 const MAX_TOTAL_BASE64_CHARS = 4300000
+// Storage 経由（files）で受け取る書類の置き場所と、取り出した元のバイト数の合計の上限
+const STORAGE_BUCKET = 'juusetsu-docs'
+const MAX_STORAGE_TOTAL_BYTES = 20 * 1024 * 1024
 
 // 無料枠。1回の生成は g1〜g5 の5回呼び出しになるため、runId 単位で数える。
 const FREE_LIMIT = Number.isFinite(Number(process.env.JUUSETSU_FREE_LIMIT))
@@ -36,6 +39,18 @@ const MAX_REGENERATE = Number.isFinite(Number(process.env.JUUSETSU_MAX_REGENERAT
 
 // PDF解析と項目の増加で60秒を超えることがあるため300秒にする
 export const config = { maxDuration: 300 }
+
+/**
+ * Storage のパスが「{userId}/{runId}/{英数字・-・_}.{pdf|jpg|jpeg|png|webp}」の形式（ASCII のみ）で、
+ * 先頭のフォルダがログイン中のユーザーの ID と一致するかを確かめる。
+ * 「.」はファイル名と拡張子の区切りにしか使えないため、「../」などは通らない。
+ */
+export function isValidStoragePath(path, userId) {
+  if (typeof path !== 'string' || typeof userId !== 'string' || userId === '') return false
+  const m = path.match(/^([A-Za-z0-9-]+)\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)\.(pdf|jpg|jpeg|png|webp)$/)
+  if (!m) return false
+  return m[1] === userId
+}
 
 /**
  * 重説ドラフト生成用のシステムプロンプト。
@@ -104,7 +119,7 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Request body is required' })
   }
 
-  const { address, propertyType, ageYears, pdfs, group, runId } = body
+  const { address, propertyType, ageYears, pdfs, files, group, runId } = body
 
   // 認証ゲート（admin系APIと同じ流儀）
   const authHeader = req.headers.authorization || ''
@@ -201,8 +216,10 @@ export default async function handler(req, res) {
   }
 
   const rawPdfs = Array.isArray(pdfs) ? pdfs : []
+  // Storage 経由の書類（{ name, path, mediaType }）。送られていなければ空で、従来の pdfs だけの処理になる
+  const rawFiles = Array.isArray(files) ? files : []
 
-  if (rawPdfs.length > MAX_FILES) {
+  if (rawPdfs.length + rawFiles.length > MAX_FILES) {
     return res.status(400).json({ error: '書類のページ数が多すぎます（画像化したページを含めて最大100件）' })
   }
 
@@ -225,6 +242,41 @@ export default async function handler(req, res) {
   }
   if (totalChars > MAX_TOTAL_BASE64_CHARS) {
     return res.status(400).json({ error: 'PDFの合計サイズが上限を超えています' })
+  }
+
+  // Storage 経由の書類：先にすべての指定を確かめてから、順に取り出して base64 にし、pdfs の書類の後ろにつなぐ
+  if (rawFiles.length > 0) {
+    for (const f of rawFiles) {
+      const ok =
+        f &&
+        typeof f === 'object' &&
+        isValidStoragePath(f.path, userId) &&
+        typeof f.mediaType === 'string' &&
+        ALLOWED_MEDIA_TYPES.indexOf(f.mediaType) !== -1
+      if (!ok) {
+        return res.status(400).json({ error: '書類の指定が正しくありません' })
+      }
+    }
+
+    let storageBytes = 0
+    for (const f of rawFiles) {
+      const { data: blob, error: downloadErr } = await supabaseAdmin.storage
+        .from(STORAGE_BUCKET)
+        .download(f.path)
+      if (downloadErr || !blob) {
+        return res.status(400).json({ error: '書類の読み込みに失敗しました。もう一度書類を追加してください' })
+      }
+      const buffer = Buffer.from(await blob.arrayBuffer())
+      storageBytes = storageBytes + buffer.length
+      if (storageBytes > MAX_STORAGE_TOTAL_BYTES) {
+        return res.status(400).json({ error: '書類の合計サイズが上限（20MB）を超えています' })
+      }
+      validPdfs.push({
+        name: typeof f.name === 'string' ? f.name : '',
+        data: buffer.toString('base64'),
+        mediaType: f.mediaType,
+      })
+    }
   }
 
   const safePropertyType =
