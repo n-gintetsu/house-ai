@@ -85,6 +85,11 @@ const PAGE_IMAGE_EDGE = 1568
 const PAGE_JPEG_QUALITY = 0.6
 const PAGE_JPEG_QUALITY_LOW = 0.45
 const PAGE_MAX_BYTES = 180000
+// 参考重説だけの画像化の設定（書類の画像化には使わない）。
+// スキャンした重説は文字が小さいため、画質を上げ、サイズによる画質の引き下げはしない
+const REF_PAGE_JPEG_QUALITY = 0.8
+// 幅が高さのこの倍率より大きいページ・画像は、見開き（2ページ分）とみなして左右に分ける
+const REF_SPLIT_RATIO = 1.2
 
 function readAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -288,6 +293,161 @@ function processFile(file) {
   }
   if (name.endsWith('.jpg') || name.endsWith('.jpeg') || name.endsWith('.png') || name.endsWith('.webp')) {
     return processImage(file)
+  }
+  return Promise.reject(new Error('対応していない形式のファイルです。PDFまたは画像（JPEG・PNG・WebP）を選択してください'))
+}
+
+// ---- 参考重説だけの画像化（書類の処理 processFile・processLargePdf・processImage は使わず、変えない） ----
+
+// canvas を左右半分ずつの2枚の canvas に切り分ける（左 → 右の順）
+function splitCanvasHalves(canvas) {
+  const leftWidth = Math.floor(canvas.width / 2)
+  const widths = [leftWidth, canvas.width - leftWidth]
+  const offsets = [0, leftWidth]
+  return widths.map((w, i) => {
+    const half = document.createElement('canvas')
+    half.width = w
+    half.height = canvas.height
+    const hctx = half.getContext('2d')
+    hctx.fillStyle = '#FFFFFF'
+    hctx.fillRect(0, 0, half.width, half.height)
+    hctx.drawImage(canvas, offsets[i], 0, w, canvas.height, 0, 0, w, canvas.height)
+    return half
+  })
+}
+
+// 横長のページを縦向きに直す（書類の画像化と同じく左に90°回す）
+function rotateToPortrait(canvas) {
+  if (canvas.width <= canvas.height) return canvas
+  const rotated = document.createElement('canvas')
+  rotated.width = canvas.height
+  rotated.height = canvas.width
+  const rctx = rotated.getContext('2d')
+  rctx.translate(0, rotated.height)
+  rctx.rotate(-Math.PI / 2)
+  rctx.drawImage(canvas, 0, 0)
+  return rotated
+}
+
+// 見開きかどうかと、描画の倍率を決める。
+// 見開きなら、分けた1枚（幅の半分 × 高さ）の長辺が PAGE_IMAGE_EDGE になる倍率にする（全体を縮めてから切らない）
+function referenceLayout(width, height) {
+  const split = width > height * REF_SPLIT_RATIO
+  const halfWidth = width / 2
+  const longEdge = split ? (halfWidth > height ? halfWidth : height) : (width > height ? width : height)
+  return { split: split, scale: PAGE_IMAGE_EDGE / longEdge }
+}
+
+// 描画済みの canvas を、参考重説のページ画像（見開きなら左右2枚）にして pages に足す。label は名前の括弧内に使う
+function pushReferencePages(canvas, split, labelBase, pages) {
+  const canvases = split ? splitCanvasHalves(canvas) : [rotateToPortrait(canvas)]
+  const suffixes = split ? ['左', '右'] : ['']
+  let bytes = 0
+  for (let i = 0; i < canvases.length; i++) {
+    const data = base64Part(canvases[i].toDataURL('image/jpeg', REF_PAGE_JPEG_QUALITY))
+    const suffix = suffixes[i]
+    const label = suffix ? (labelBase ? labelBase + '・' + suffix : suffix) : labelBase
+    pages.push({ data: data, mediaType: 'image/jpeg', label: label })
+    bytes = bytes + Math.round(data.length * 0.75)
+  }
+  return bytes
+}
+
+// 参考重説の PDF は、大きさにかかわらずページごとの画像にする
+function processReferencePdf(file) {
+  return Promise.all([loadPdfjs(), file.arrayBuffer()])
+    .then(([pdfjs, buffer]) => pdfjs.getDocument({ data: new Uint8Array(buffer) }).promise)
+    .then(doc => {
+      const pages = []
+      let totalBytes = 0
+      let chain = Promise.resolve()
+      for (let n = 1; n <= doc.numPages; n++) {
+        chain = chain
+          .then(() => doc.getPage(n))
+          .then(page => {
+            const base = page.getViewport({ scale: 1 })
+            const layout = referenceLayout(base.width, base.height)
+            const viewport = page.getViewport({ scale: layout.scale })
+            const canvas = document.createElement('canvas')
+            canvas.width = Math.round(viewport.width)
+            canvas.height = Math.round(viewport.height)
+            const ctx = canvas.getContext('2d')
+            ctx.fillStyle = '#FFFFFF'
+            ctx.fillRect(0, 0, canvas.width, canvas.height)
+            return page.render({ canvas: canvas, viewport: viewport, background: '#FFFFFF' }).promise.then(() => {
+              totalBytes = totalBytes + pushReferencePages(canvas, layout.split, n + 'ページ目', pages)
+              page.cleanup()
+            })
+          })
+      }
+      return chain.then(() => {
+        if (doc.loadingTask && typeof doc.loadingTask.destroy === 'function') {
+          doc.loadingTask.destroy()
+        } else if (typeof doc.destroy === 'function') {
+          doc.destroy()
+        }
+        return {
+          name: file.name,
+          mediaType: 'application/pdf',
+          data: '',
+          pages: pages,
+          bytes: totalBytes,
+        }
+      })
+    })
+    .catch((err) => {
+      console.error('processReferencePdf failed:', err)
+      throw new Error('PDFの画像化に失敗しました。必要なページだけを保存し直して添付してください')
+    })
+}
+
+// 参考重説の画像：横長（見開き）なら左右2枚に分ける。そうでなければ書類と同じ processImage で1枚にする
+function processReferenceImage(file) {
+  return readAsDataUrl(file).then(dataUrl => new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => {
+      const layout = referenceLayout(img.width, img.height)
+      if (!layout.split) {
+        processImage(file).then(resolve, reject)
+        return
+      }
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.round(img.width * layout.scale)
+      canvas.height = Math.round(img.height * layout.scale)
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      const pages = []
+      const bytes = pushReferencePages(canvas, true, '', pages)
+      resolve({
+        name: file.name,
+        mediaType: 'image/jpeg',
+        data: '',
+        pages: pages,
+        bytes: bytes,
+      })
+    }
+    img.onerror = () => reject(new Error('画像の読み込みに失敗しました'))
+    img.src = dataUrl
+  }))
+}
+
+// 参考重説の変換。形式の判定とエラーは processFile と同じ
+function processReferenceFile(file) {
+  const type = (file.type || '').toLowerCase()
+  const name = (file.name || '').toLowerCase()
+  if (isHeic(file)) {
+    return Promise.reject(new Error('HEIC形式は対応していません。PNGまたはJPEGで保存し直してください'))
+  }
+  if (type === 'application/pdf' || name.endsWith('.pdf')) {
+    return processReferencePdf(file)
+  }
+  if (type === 'image/jpeg' || type === 'image/png' || type === 'image/webp') {
+    return processReferenceImage(file)
+  }
+  if (name.endsWith('.jpg') || name.endsWith('.jpeg') || name.endsWith('.png') || name.endsWith('.webp')) {
+    return processReferenceImage(file)
   }
   return Promise.reject(new Error('対応していない形式のファイルです。PDFまたは画像（JPEG・PNG・WebP）を選択してください'))
 }
@@ -578,7 +738,8 @@ export default function ProDocsPage() {
       for (const f of list) {
         if (Array.isArray(f.pages)) {
           f.pages.forEach((p, i) => {
-            out.push({ name: f.name + '（' + (i + 1) + 'ページ目）', path: p.path, mediaType: p.mediaType })
+            // 参考重説のページは label（例: 3ページ目・左）を使う。書類のページには label がない
+            out.push({ name: f.name + '（' + (p.label ? p.label : (i + 1) + 'ページ目') + '）', path: p.path, mediaType: p.mediaType })
           })
         } else {
           out.push({ name: f.name, path: f.path, mediaType: f.mediaType })
@@ -704,7 +865,7 @@ export default function ProDocsPage() {
           errorMessage = others.length > 0 || isReference ? '書類と参考重説は合わせて最大50件までです' : '書類は最大50件までです'
           return null
         }
-        return processFile(file)
+        return (isReference ? processReferenceFile : processFile)(file)
           .then(result => {
             // sourceFile はハッシュを後から計算するためだけに持つ（API には送らない）
             const processed = Object.assign({}, result, { sourceSize: file.size, sourceFile: file })
@@ -769,7 +930,8 @@ export default function ProDocsPage() {
       let chain = Promise.resolve()
       processed.pages.forEach(p => {
         chain = chain.then(() => uploadOne(p.data, p.mediaType).then(path => {
-          pages.push({ path: path, mediaType: p.mediaType })
+          // 参考重説のページだけ label を持つ（書類のページは今までと同じ形）
+          pages.push(p.label ? { path: path, mediaType: p.mediaType, label: p.label } : { path: path, mediaType: p.mediaType })
         }))
       })
       return chain
@@ -1798,7 +1960,7 @@ export default function ProDocsPage() {
                   <span style={{ fontSize: '13px', color: '#E2E8F0' }}>
                     {file.name}
                     <span style={{ fontSize: '11px', color: '#64748B', marginLeft: '6px' }}>
-                      {Array.isArray(file.pages) ? 'PDF（画像化・' + file.pages.length + 'ページ）' : file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
+                      {Array.isArray(file.pages) ? (file.mediaType === 'application/pdf' ? 'PDF（画像化・' : '画像（左右に分割・') + file.pages.length + '枚）' : file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
                     </span>
                   </span>
                   <button
