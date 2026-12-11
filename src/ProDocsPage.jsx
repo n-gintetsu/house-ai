@@ -347,6 +347,10 @@ export default function ProDocsPage() {
   const [propertyType, setPropertyType] = useState('')
   const [ageYears, setAgeYears] = useState('')
   const [pdfs, setPdfs] = useState([])
+  // 参考重説（マンションのみ）。書類とは別に持ち、件数と合計サイズは書類と合わせて数える
+  const [refPdfs, setRefPdfs] = useState([])
+  // 参考重説の区分。'same_room'（同じ部屋の過去の重説）か 'other_room'（同じマンションの別の部屋の重説）
+  const [referenceMode, setReferenceMode] = useState('other_room')
   const [logIndex, setLogIndex] = useState(0)
   const [draft, setDraft] = useState(null)
   const [activeItem, setActiveItem] = useState(0)
@@ -355,6 +359,7 @@ export default function ProDocsPage() {
   const [chatLoading, setChatLoading] = useState(false)
   const [menuCollapsed, setMenuCollapsed] = useState(false)
   const [fileError, setFileError] = useState('')
+  const [refFileError, setRefFileError] = useState('')
   const [apiError, setApiError] = useState('')
   const [regenLoading, setRegenLoading] = useState(false)
   const [regenError, setRegenError] = useState('')
@@ -406,6 +411,7 @@ export default function ProDocsPage() {
 
   const fileInputRef = useRef(null)
   const addFileInputRef = useRef(null)
+  const refFileInputRef = useRef(null)
   const regenFileInputRef = useRef(null)
   const templateInputRef = useRef(null)
   const chatEndRef = useRef(null)
@@ -525,7 +531,11 @@ export default function ProDocsPage() {
             'Content-Type': 'application/json',
             Authorization: 'Bearer ' + token,
           },
-          body: JSON.stringify({ address, propertyType, ageYears, pdfs: [], files: encoded, group: groupId, runId: currentRunId })
+          body: JSON.stringify(
+            referenceEncoded.length > 0
+              ? { address, propertyType, ageYears, pdfs: [], files: encoded, group: groupId, runId: currentRunId, referenceFiles: referenceEncoded, referenceMode: referenceMode }
+              : { address, propertyType, ageYears, pdfs: [], files: encoded, group: groupId, runId: currentRunId }
+          )
         })
       })
       .then(r => r.json().catch(() => ({})).then(data => {
@@ -563,16 +573,22 @@ export default function ProDocsPage() {
 
     // 書類は追加したときに Storage へアップロード済みなので、置き場所（path）だけを送る
     // 画像化したPDFはページごとに展開する
-    const encoded = []
-    for (const f of pdfs) {
-      if (Array.isArray(f.pages)) {
-        f.pages.forEach((p, i) => {
-          encoded.push({ name: f.name + '（' + (i + 1) + 'ページ目）', path: p.path, mediaType: p.mediaType })
-        })
-      } else {
-        encoded.push({ name: f.name, path: f.path, mediaType: f.mediaType })
+    const encodeList = (list) => {
+      const out = []
+      for (const f of list) {
+        if (Array.isArray(f.pages)) {
+          f.pages.forEach((p, i) => {
+            out.push({ name: f.name + '（' + (i + 1) + 'ページ目）', path: p.path, mediaType: p.mediaType })
+          })
+        } else {
+          out.push({ name: f.name, path: f.path, mediaType: f.mediaType })
+        }
       }
+      return out
     }
+    const encoded = encodeList(pdfs)
+    // 参考重説はマンションのときだけ送る。送らないときは body を今までとまったく同じにする
+    const referenceEncoded = propertyType === 'マンション' && refPdfs.length > 0 ? encodeList(refPdfs) : []
 
     return Promise.resolve().then(() => {
       let chain = Promise.resolve()
@@ -621,16 +637,24 @@ export default function ProDocsPage() {
     }
   }, [chatMessages])
 
-  const handleFileChange = (e) => {
+  // target が 'reference' のときは参考重説に、それ以外は書類に追加する。
+  // 重複・件数・合計サイズは、書類と参考重説を合わせて調べる
+  const handleFileChange = (e, target) => {
     const files = Array.from(e.target.files)
     e.target.value = ''
     if (files.length === 0) return
 
-    setFileError('')
+    const isReference = target === 'reference'
+    const setList = isReference ? setRefPdfs : setPdfs
+    const setError = isReference ? setRefFileError : setFileError
+    // もう一方の一覧（参考重説なら書類、書類なら参考重説）
+    const others = isReference ? pdfs : refPdfs
+
+    setError('')
     setFileProcessing(true)
 
     // 1件ずつ変換し、上限に達したらそこで打ち切る
-    let accepted = pdfs.slice()
+    let accepted = (isReference ? refPdfs : pdfs).slice()
     let errorMessage = ''
     // 中身が同じで追加しなかった書類の名前
     const duplicateNames = []
@@ -650,7 +674,7 @@ export default function ProDocsPage() {
         // 追加済みの一覧（今回まとめて選んだ中で先に追加したものを含む）と中身で比べる。
         // 元のファイルの大きさ（sourceSize）が同じものがあるときだけ、両方の SHA-256 を計算して比べる。
         // 画像に変換したPDFも、変換前の元のファイルで比べる。ハッシュを計算できなければ重複ではないものとして扱う
-        const sameSize = accepted.filter(f => f.sourceSize === file.size)
+        const sameSize = accepted.concat(others).filter(f => f.sourceSize === file.size)
         let newHash = null
         let check = Promise.resolve(false)
         if (sameSize.length > 0) {
@@ -676,8 +700,8 @@ export default function ProDocsPage() {
           duplicateNames.push(file.name)
           return null
         }
-        if (accepted.length >= MAX_FILE_COUNT) {
-          errorMessage = '書類は最大50件までです'
+        if (accepted.length + others.length >= MAX_FILE_COUNT) {
+          errorMessage = others.length > 0 || isReference ? '書類と参考重説は合わせて最大50件までです' : '書類は最大50件までです'
           return null
         }
         return processFile(file)
@@ -686,11 +710,11 @@ export default function ProDocsPage() {
             const processed = Object.assign({}, result, { sourceSize: file.size, sourceFile: file })
             if (newHash) processed.sourceHash = newHash
             let totalSize = processed.bytes
-            for (const f of accepted) {
+            for (const f of accepted.concat(others)) {
               totalSize = totalSize + f.bytes
             }
             if (totalSize > MAX_TOTAL_FILE_BYTES) {
-              errorMessage = '書類の合計サイズが上限（20MB）を超えています'
+              errorMessage = others.length > 0 || isReference ? '書類と参考重説の合計サイズが上限（20MB）を超えています' : '書類の合計サイズが上限（20MB）を超えています'
               return null
             }
             return uploadProcessed(processed, userId)
@@ -720,8 +744,8 @@ export default function ProDocsPage() {
       if (uploadFailedNames.length > 0) {
         messages.push('書類のアップロードに失敗しました：' + uploadFailedNames.join('、'))
       }
-      setPdfs(accepted)
-      setFileError(messages.join(' ／ '))
+      setList(accepted)
+      setError(messages.join(' ／ '))
       setFileProcessing(false)
     })
   }
@@ -775,6 +799,15 @@ export default function ProDocsPage() {
       removeStoragePaths(Array.isArray(target.pages) ? target.pages.map(p => p.path) : [target.path])
     }
     setPdfs(prev => prev.filter((_, i) => i !== index))
+  }
+
+  const removeReferenceFile = (index) => {
+    setRefFileError('')
+    const target = refPdfs[index]
+    if (target) {
+      removeStoragePaths(Array.isArray(target.pages) ? target.pages.map(p => p.path) : [target.path])
+    }
+    setRefPdfs(prev => prev.filter((_, i) => i !== index))
   }
 
   const handleRegenerate = () => {
@@ -1714,13 +1747,13 @@ export default function ProDocsPage() {
                     </button>
                   </div>
                 ))}
-                {pdfs.length < MAX_FILE_COUNT ? (
+                {pdfs.length + refPdfs.length < MAX_FILE_COUNT ? (
                   <button
                     onClick={() => addFileInputRef.current ? addFileInputRef.current.click() : null}
                     disabled={fileProcessing}
                     style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '8px', width: '100%', borderRadius: '6px', cursor: fileProcessing ? 'not-allowed' : 'pointer', fontSize: '13px', marginTop: '8px', opacity: fileProcessing ? 0.5 : 1 }}
                   >
-                    {fileProcessing ? '処理中...' : `+ 書類を追加（${pdfs.length}/${MAX_FILE_COUNT}）`}
+                    {fileProcessing ? '処理中...' : `+ 書類を追加（${pdfs.length + refPdfs.length}/${MAX_FILE_COUNT}）`}
                   </button>
                 ) : null}
               </div>
@@ -1729,6 +1762,67 @@ export default function ProDocsPage() {
               <div style={{ fontSize: '12px', color: '#EF4444', marginTop: '8px' }}>{fileError}</div>
             ) : null}
           </div>
+
+          {propertyType === 'マンション' ? (
+            <div style={{ marginBottom: '24px' }}>
+              <div style={{ fontSize: '12px', color: '#94A3B8', marginBottom: '4px' }}>参考重説（任意）</div>
+              <div style={{ fontSize: '11px', color: '#475569', marginBottom: '8px' }}>同じマンションの過去の重要事項説明書（PDF・画像）を入れると、今回の書類に記載がない項目を写します。</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', marginBottom: '8px' }}>
+                {[
+                  { value: 'same_room', label: '同じ部屋の過去の重説' },
+                  { value: 'other_room', label: '同じマンションの別の部屋の重説' },
+                ].map(opt => (
+                  <label key={opt.value} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: referenceMode === opt.value ? '#E2E8F0' : '#64748B', cursor: 'pointer' }}>
+                    <input
+                      type="radio"
+                      name="referenceMode"
+                      value={opt.value}
+                      checked={referenceMode === opt.value}
+                      onChange={() => setReferenceMode(opt.value)}
+                      style={{ fontSize: '16px', accentColor: '#D4AF37', margin: 0, cursor: 'pointer' }}
+                    />
+                    {opt.label}
+                  </label>
+                ))}
+              </div>
+              <input
+                ref={refFileInputRef}
+                type="file"
+                accept=".pdf,image/jpeg,image/png,image/webp"
+                multiple
+                style={{ display: 'none' }}
+                onChange={e => handleFileChange(e, 'reference')}
+              />
+              {refPdfs.map((file, index) => (
+                <div key={index} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: '#111827', borderRadius: '6px', marginBottom: '4px' }}>
+                  <span style={{ fontSize: '13px', color: '#E2E8F0' }}>
+                    {file.name}
+                    <span style={{ fontSize: '11px', color: '#64748B', marginLeft: '6px' }}>
+                      {Array.isArray(file.pages) ? 'PDF（画像化・' + file.pages.length + 'ページ）' : file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
+                    </span>
+                  </span>
+                  <button
+                    onClick={() => removeReferenceFile(index)}
+                    style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              {pdfs.length + refPdfs.length < MAX_FILE_COUNT ? (
+                <button
+                  onClick={() => refFileInputRef.current ? refFileInputRef.current.click() : null}
+                  disabled={fileProcessing}
+                  style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '8px', width: '100%', borderRadius: '6px', cursor: fileProcessing ? 'not-allowed' : 'pointer', fontSize: '13px', marginTop: refPdfs.length > 0 ? '8px' : '0', opacity: fileProcessing ? 0.5 : 1 }}
+                >
+                  {fileProcessing ? '処理中...' : '+ 参考重説を追加'}
+                </button>
+              ) : null}
+              {refFileError ? (
+                <div style={{ fontSize: '12px', color: '#EF4444', marginTop: '8px' }}>{refFileError}</div>
+              ) : null}
+            </div>
+          ) : null}
 
           <div style={{ background: '#0D1117', border: '1px solid #1E293B', borderRadius: '8px', padding: '16px', marginTop: '24px' }}>
             <div style={{ fontSize: '12px', color: '#64748B' }}>AIが入力可能な項目を自動入力し、確認が必要な項目にフラグを立てます。</div>
@@ -1836,11 +1930,13 @@ export default function ProDocsPage() {
     )
   }
 
+  // 件数と合計サイズは、書類と参考重説を合わせて数える
   let totalPdfBytes = 0
-  for (const f of pdfs) {
+  for (const f of pdfs.concat(refPdfs)) {
     totalPdfBytes = totalPdfBytes + f.bytes
   }
-  const isOverLimit = pdfs.length > MAX_FILE_COUNT || totalPdfBytes > MAX_TOTAL_FILE_BYTES
+  const totalFileCount = pdfs.length + refPdfs.length
+  const isOverLimit = totalFileCount > MAX_FILE_COUNT || totalPdfBytes > MAX_TOTAL_FILE_BYTES
 
   if (screen === 'draft') {
     return (
@@ -1985,7 +2081,7 @@ export default function ProDocsPage() {
                 <div style={{ fontSize: '11px', color: '#475569', marginBottom: '4px' }}>まだ書類はありません</div>
               )}
               <div style={{ fontSize: '11px', color: isOverLimit ? '#EF4444' : '#64748B', marginTop: '4px' }}>
-                合計 {formatMb(totalPdfBytes)} / 20MB（{pdfs.length}/{MAX_FILE_COUNT}ファイル）
+                合計 {formatMb(totalPdfBytes)} / 20MB（{totalFileCount}/{MAX_FILE_COUNT}ファイル）
               </div>
               {fileError ? (
                 <div style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px' }}>{fileError}</div>
@@ -2006,8 +2102,8 @@ export default function ProDocsPage() {
               <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
                 <button
                   onClick={() => regenFileInputRef.current ? regenFileInputRef.current.click() : null}
-                  disabled={pdfs.length >= MAX_FILE_COUNT || fileProcessing}
-                  style={{ flex: 1, background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '8px', borderRadius: '6px', cursor: pdfs.length >= MAX_FILE_COUNT || fileProcessing ? 'not-allowed' : 'pointer', fontSize: '13px', fontWeight: '400', opacity: pdfs.length >= MAX_FILE_COUNT || fileProcessing ? 0.5 : 1 }}
+                  disabled={totalFileCount >= MAX_FILE_COUNT || fileProcessing}
+                  style={{ flex: 1, background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '8px', borderRadius: '6px', cursor: totalFileCount >= MAX_FILE_COUNT || fileProcessing ? 'not-allowed' : 'pointer', fontSize: '13px', fontWeight: '400', opacity: totalFileCount >= MAX_FILE_COUNT || fileProcessing ? 0.5 : 1 }}
                 >
                   {fileProcessing ? '処理中...' : '書類を追加'}
                 </button>
