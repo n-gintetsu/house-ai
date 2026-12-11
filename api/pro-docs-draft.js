@@ -119,7 +119,7 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Request body is required' })
   }
 
-  const { address, propertyType, ageYears, pdfs, files, group, runId } = body
+  const { address, propertyType, ageYears, pdfs, files, group, runId, referenceFiles, referenceMode } = body
 
   // 認証ゲート（admin系APIと同じ流儀）
   const authHeader = req.headers.authorization || ''
@@ -218,8 +218,13 @@ export default async function handler(req, res) {
   const rawPdfs = Array.isArray(pdfs) ? pdfs : []
   // Storage 経由の書類（{ name, path, mediaType }）。送られていなければ空で、従来の pdfs だけの処理になる
   const rawFiles = Array.isArray(files) ? files : []
+  // 参考重説（過去の重要事項説明書）。files と同じ形で、書類とは別に受け取る。送られていなければ空で、今までどおりの処理になる
+  const rawReferenceFiles = Array.isArray(referenceFiles) ? referenceFiles : []
+  // 参考重説の区分。参考重説があるのに区分が正しくなければ、写す項目が少ない安全な方（別の部屋）として扱う
+  const safeReferenceMode =
+    referenceMode === 'same_room' || referenceMode === 'other_room' ? referenceMode : 'other_room'
 
-  if (rawPdfs.length + rawFiles.length > MAX_FILES) {
+  if (rawPdfs.length + rawFiles.length + rawReferenceFiles.length > MAX_FILES) {
     return res.status(400).json({ error: '書類のページ数が多すぎます（画像化したページを含めて最大100件）' })
   }
 
@@ -245,8 +250,10 @@ export default async function handler(req, res) {
   }
 
   // Storage 経由の書類：先にすべての指定を確かめてから、順に取り出して base64 にし、pdfs の書類の後ろにつなぐ
-  if (rawFiles.length > 0) {
-    for (const f of rawFiles) {
+  // 参考重説も同じ確かめ方をし、件数と合計サイズは書類と合わせて数える
+  const validReferenceFiles = []
+  if (rawFiles.length > 0 || rawReferenceFiles.length > 0) {
+    for (const f of rawFiles.concat(rawReferenceFiles)) {
       const ok =
         f &&
         typeof f === 'object' &&
@@ -259,7 +266,11 @@ export default async function handler(req, res) {
     }
 
     let storageBytes = 0
-    for (const f of rawFiles) {
+    const allStorageFiles = rawFiles.concat(rawReferenceFiles)
+    for (let i = 0; i < allStorageFiles.length; i++) {
+      const f = allStorageFiles[i]
+      // 書類の後ろに参考重説が並ぶ。参考重説は validReferenceFiles に分けて持つ
+      const isReference = i >= rawFiles.length
       const { data: blob, error: downloadErr } = await supabaseAdmin.storage
         .from(STORAGE_BUCKET)
         .download(f.path)
@@ -271,11 +282,16 @@ export default async function handler(req, res) {
       if (storageBytes > MAX_STORAGE_TOTAL_BYTES) {
         return res.status(400).json({ error: '書類の合計サイズが上限（20MB）を超えています' })
       }
-      validPdfs.push({
+      const entry = {
         name: typeof f.name === 'string' ? f.name : '',
         data: buffer.toString('base64'),
         mediaType: f.mediaType,
-      })
+      }
+      if (isReference) {
+        validReferenceFiles.push(entry)
+      } else {
+        validPdfs.push(entry)
+      }
     }
   }
 
@@ -299,28 +315,44 @@ export default async function handler(req, res) {
     }
   }
 
-  // 公式ドキュメントの推奨どおり、添付ブロックをテキストより前に置く
-  const content = []
-  for (const f of validPdfs) {
+  // 書類1件を、AIに渡す添付ブロック（PDF は document、画像は image）にする
+  const toAttachmentBlock = (f) => {
     if (f.mediaType === 'application/pdf') {
-      content.push({
+      return {
         type: 'document',
         source: {
           type: 'base64',
           media_type: 'application/pdf',
           data: f.data,
         },
-      })
-    } else {
-      content.push({
-        type: 'image',
-        source: {
-          type: 'base64',
-          media_type: f.mediaType,
-          data: f.data,
-        },
-      })
+      }
     }
+    return {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: f.mediaType,
+        data: f.data,
+      },
+    }
+  }
+
+  // 公式ドキュメントの推奨どおり、添付ブロックをテキストより前に置く
+  // 参考重説があるときは、参考重説 → 今回の書類 の順に並べ、それぞれの直前に固定の見出しの文章を置く。
+  // 見出しはキャッシュの区切りより前に入るため、毎回同じ文言にする（可変の情報を入れない）
+  const hasReference = validReferenceFiles.length > 0
+  const content = []
+  if (hasReference) {
+    content.push({ type: 'text', text: 'ここから参考重説（過去に作成された重要事項説明書）です。' })
+    for (const f of validReferenceFiles) {
+      content.push(toAttachmentBlock(f))
+    }
+    if (validPdfs.length > 0) {
+      content.push({ type: 'text', text: 'ここから今回の取引のために取得した書類です。' })
+    }
+  }
+  for (const f of validPdfs) {
+    content.push(toAttachmentBlock(f))
   }
   // グループ生成時は最後の添付ブロック（PDF・画像を問わない）にキャッシュの区切りを置く。
   // ここを間違えるとプロンプトキャッシュが効かずコストが跳ねる。
@@ -328,17 +360,26 @@ export default async function handler(req, res) {
     content[content.length - 1].cache_control = { type: 'ephemeral' }
   }
 
-  const fileNames = validPdfs
+  const toFileNames = (list) => list
     .map((f) => {
       const name = typeof f.name === 'string' && f.name !== '' ? f.name : '名称不明'
       return f.mediaType === 'application/pdf' ? name : name + '（画像）'
     })
     .join('、')
+  const fileNames = toFileNames(validPdfs)
+
+  // 参考重説があるときだけ、件数・ファイル名と区分の行を足す（キャッシュの区切りより後ろの文章なので可変でよい）
+  const referenceNames = toFileNames(validReferenceFiles)
+  const referenceLines = hasReference
+    ? `
+参考重説: ${validReferenceFiles.length}件${referenceNames ? `（${referenceNames}）` : ''}
+参考重説の区分: ${safeReferenceMode === 'same_room' ? '同じ部屋の過去の重説' : '同じマンションの別の部屋の重説'}`
+    : ''
 
   const propertyLines = `物件所在地: ${address}
 物件種別: ${safePropertyType}
 築年数: ${safeAgeYears || '不明'}
-添付書類: ${validPdfs.length}件${fileNames ? `（${fileNames}）` : ''}`
+添付書類: ${validPdfs.length}件${fileNames ? `（${fileNames}）` : ''}${referenceLines}`
 
   content.push({
     type: 'text',
