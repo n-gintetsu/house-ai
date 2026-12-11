@@ -378,6 +378,9 @@ export default function ProDocsPage() {
   // 宅建士の手入力。draft とは別に持ち、作り直しで消えないようにする
   // 形式: { カテゴリkey: { フィールドkey: 文字列 } }
   const [manualEdits, setManualEdits] = useState({})
+  // 宅建士が一度でも修正した項目（見た目の色分けだけに使う。転記・保存には使わない）
+  // 形式: { カテゴリkey: { フィールドkey: true } }。空にしても true のまま
+  const [touchedFields, setTouchedFields] = useState({})
   // 表紙の情報（転記用）。売主の住所・氏名は null の間は AI ドラフトの値を使う
   const [coverExplainDate, setCoverExplainDate] = useState('')
   const [coverBuyerName, setCoverBuyerName] = useState('')
@@ -931,6 +934,11 @@ export default function ProDocsPage() {
 
   // 空文字はキーごと削除し、AIの値に戻す
   const updateManualEdit = (categoryKey, fieldKey, text) => {
+    setTouchedFields(prev => {
+      const next = Object.assign({}, prev)
+      next[categoryKey] = Object.assign({}, next[categoryKey] || {}, { [fieldKey]: true })
+      return next
+    })
     setManualEdits(prev => {
       const next = Object.assign({}, prev)
       const section = Object.assign({}, next[categoryKey] || {})
@@ -1443,16 +1451,18 @@ export default function ProDocsPage() {
   }
 
   // 宅建士が一覧しながら埋められるよう、入力欄は常時表示する（編集モードは作らない）
-  const renderFieldInput = (categoryKey, field) => {
+  // borderColor を渡したときだけ枠線の色を変える（渡さなければ今までの枠線）
+  const renderFieldInput = (categoryKey, field, borderColor) => {
     const resolved = getFieldValue(categoryKey, field.key)
     const current = resolved === null || resolved === undefined ? '' : String(resolved)
     const hasOptions = Array.isArray(field.options) && field.options.length > 0
+    const inputStyle = borderColor ? Object.assign({}, fieldInputStyle, { border: '1px solid ' + borderColor }) : fieldInputStyle
 
     return hasOptions ? (
       <select
         value={current}
         onChange={e => updateManualEdit(categoryKey, field.key, e.target.value)}
-        style={fieldInputStyle}
+        style={inputStyle}
       >
         <option value="">未入力</option>
         {field.options.map(o => {
@@ -1468,9 +1478,27 @@ export default function ProDocsPage() {
         type="text"
         value={current}
         onChange={e => updateManualEdit(categoryKey, field.key, e.target.value)}
-        style={fieldInputStyle}
+        style={inputStyle}
       />
     )
+  }
+
+  // 項目カードの色（見た目だけ）。修正したことがある → 青、値がない → グレー（枠線は今まで通り）、
+  // AIのメモ（note がない項目は値そのもの）に要確認の言葉がある → オレンジ、それ以外 → 緑
+  const FIELD_CHECK_WORDS = ['要確認', '確認が必要', '確認してください', '推定', '不明', '判定不可', '確認できない', '確認不可']
+  const hasFieldCheckWord = (text) => {
+    if (typeof text !== 'string' || text === '') return false
+    return FIELD_CHECK_WORDS.some(w => text.indexOf(w) !== -1)
+  }
+  const getFieldColor = (categoryKey, fieldKey, rawValue) => {
+    const touched = touchedFields[categoryKey]
+    if (touched && touched[fieldKey] === true) return '#3B82F6'
+    const isObject = rawValue !== null && rawValue !== undefined && typeof rawValue === 'object'
+    const value = isObject ? rawValue.value : rawValue
+    if (value === null || value === undefined || String(value).trim() === '') return null
+    const checkText = isObject ? rawValue.note : String(value)
+    if (hasFieldCheckWord(checkText)) return '#F59E0B'
+    return '#10B981'
   }
 
   const renderField = (categoryKey, field) => {
@@ -1478,10 +1506,14 @@ export default function ProDocsPage() {
     const rawValue = section && typeof section === 'object' ? section[field.key] : null
     const manual = isManualField(categoryKey, field.key)
     const manualText = manual ? manualEdits[categoryKey][field.key] : ''
+    const fieldColor = getFieldColor(categoryKey, field.key, rawValue)
 
     return (
       <div style={{ background: '#111827', border: '1px solid #1E293B', borderRadius: '8px', padding: '16px' }}>
-        <div style={{ fontSize: '12px', color: '#E5E7EB', fontWeight: '500', marginBottom: '4px' }}>{field.label}</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
+          <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: fieldColor || '#6B7280', display: 'inline-block', flexShrink: 0 }} />
+          <div style={{ fontSize: '12px', color: '#E5E7EB', fontWeight: '500' }}>{field.label}</div>
+        </div>
         {manual ? (
           <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
             <span style={{ fontSize: '14px', color: '#E2E8F0' }}>{optionLabel(field.options, manualText)}</span>
@@ -1490,7 +1522,7 @@ export default function ProDocsPage() {
         ) : (
           renderFieldValue(rawValue, field.options)
         )}
-        {renderFieldInput(categoryKey, field)}
+        {renderFieldInput(categoryKey, field, fieldColor)}
       </div>
     )
   }
@@ -1727,6 +1759,7 @@ export default function ProDocsPage() {
                 setRunId(crypto.randomUUID())
                 // 新規生成なので手入力もリセットする（作り直しでは保持する）
                 setManualEdits({})
+                setTouchedFields({})
                 // 書類のアップロード先のフォルダも作り直す（追加済みの書類は、それぞれの path をそのまま使う）
                 setUploadId(crypto.randomUUID())
                 // 物件ごとに違う転記用の入力も戻す（取引態様・建物の種類・自社情報・宅建士の選択・文例集は戻さない）
@@ -1850,6 +1883,10 @@ export default function ProDocsPage() {
               <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#6B7280', display: 'inline-block' }} />
               宅建士記入
             </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: '#3B82F6' }}>
+              <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#3B82F6', display: 'inline-block' }} />
+              修正済
+            </span>
           </div>
 
           <div
@@ -1865,8 +1902,8 @@ export default function ProDocsPage() {
               {menuItems.map((item, i) => {
                 const sectionData = draft ? draft[item.key] : null
                 const status = sectionData ? sectionData.status : null
-                // 手入力が1つでもあれば「宅建士記入」の色を優先する
-                const dotColor = hasManualInCategory(item.key) ? '#6B7280' : getStatusColor(status)
+                // 手入力が1つでもあれば「修正済」の色（青）を優先する
+                const dotColor = hasManualInCategory(item.key) ? '#3B82F6' : getStatusColor(status)
                 return (
                   <div
                     key={item.key}
