@@ -11,7 +11,7 @@ const supabaseAdmin = createClient(
 const MODEL = 'claude-sonnet-4-6'
 const MAX_TOKENS = 3000
 const MAX_TOKENS_GROUP = 4000
-const MAX_FILES = 40
+const MAX_FILES = 100
 const ALLOWED_MEDIA_TYPES = [
   'application/pdf',
   'image/jpeg',
@@ -34,8 +34,8 @@ const MAX_REGENERATE = Number.isFinite(Number(process.env.JUUSETSU_MAX_REGENERAT
   ? Number(process.env.JUUSETSU_MAX_REGENERATE)
   : 10
 
-// PDF解析は30〜60秒かかるため既定タイムアウトを延長する
-export const config = { maxDuration: 60 }
+// PDF解析と項目の増加で60秒を超えることがあるため300秒にする
+export const config = { maxDuration: 300 }
 
 /**
  * 重説ドラフト生成用のシステムプロンプト。
@@ -203,7 +203,7 @@ export default async function handler(req, res) {
   const rawPdfs = Array.isArray(pdfs) ? pdfs : []
 
   if (rawPdfs.length > MAX_FILES) {
-    return res.status(400).json({ error: '書類のページ数が多すぎます（画像化したページを含めて最大40件）' })
+    return res.status(400).json({ error: '書類のページ数が多すぎます（画像化したページを含めて最大100件）' })
   }
 
   // data が文字列でない要素、および許可されていない形式の要素は無視する

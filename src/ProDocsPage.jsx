@@ -76,7 +76,7 @@ const DEFAULT_PHRASES = [
   { id: 'special_6', group: 'special', title: '契約不適合責任の免責', text: '【契約不適合責任の免責】売主は、本物件の契約不適合について責任を負わないものとします。ただし、売主が知りながら告げなかった事実については、この限りではありません。', types: ['土地', '戸建', 'マンション'], on: false },
   { id: 'special_7', group: 'special', title: '司法書士の選任', text: '【司法書士の選任】本契約に関する登記手続は、買主の指定する司法書士に依頼するものとします。', types: ['土地', '戸建', 'マンション'], on: false },
 ]
-const MAX_FILE_COUNT = 8
+const MAX_FILE_COUNT = 50
 const MAX_IMAGE_EDGE = 2000
 const PDF_CONVERT_THRESHOLD_BYTES = 1000000
 const PAGE_IMAGE_EDGE = 1568
@@ -97,6 +97,25 @@ function readAsDataUrl(file) {
     }
     reader.onerror = () => reject(new Error('書類の読み込みに失敗しました'))
     reader.readAsDataURL(file)
+  })
+}
+
+// ファイルの中身の SHA-256 を16進の文字列で返す。計算できなければ null（重複ではないものとして扱うため）
+function hashFileContent(file) {
+  return Promise.resolve()
+    .then(() => file.arrayBuffer())
+    .then(buffer => crypto.subtle.digest('SHA-256', buffer))
+    .then(digest => Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join(''))
+    .catch(() => null)
+}
+
+// 追加済みの書類のハッシュ。初めて必要になったときに元のファイル（sourceFile）から計算し、sourceHash に覚えておく
+function getEntryHash(entry) {
+  if (typeof entry.sourceHash === 'string') return Promise.resolve(entry.sourceHash)
+  if (!entry.sourceFile) return Promise.resolve(null)
+  return hashFileContent(entry.sourceFile).then(hash => {
+    if (hash) entry.sourceHash = hash
+    return hash
   })
 }
 
@@ -588,16 +607,50 @@ export default function ProDocsPage() {
     // 1件ずつ変換し、上限に達したらそこで打ち切る
     let accepted = pdfs.slice()
     let errorMessage = ''
+    // 中身が同じで追加しなかった書類の名前
+    const duplicateNames = []
     let chain = Promise.resolve()
 
     files.forEach(file => {
       chain = chain.then(() => {
+        // 追加済みの一覧（今回まとめて選んだ中で先に追加したものを含む）と中身で比べる。
+        // 元のファイルの大きさ（sourceSize）が同じものがあるときだけ、両方の SHA-256 を計算して比べる。
+        // 画像に変換したPDFも、変換前の元のファイルで比べる。ハッシュを計算できなければ重複ではないものとして扱う
+        const sameSize = accepted.filter(f => f.sourceSize === file.size)
+        let newHash = null
+        let check = Promise.resolve(false)
+        if (sameSize.length > 0) {
+          check = hashFileContent(file).then(hash => {
+            newHash = hash
+            if (!hash) return false
+            let found = false
+            let compare = Promise.resolve()
+            sameSize.forEach(entry => {
+              compare = compare.then(() => {
+                if (found) return null
+                return getEntryHash(entry).then(h => {
+                  if (h && h === hash) found = true
+                  return null
+                })
+              })
+            })
+            return compare.then(() => found)
+          })
+        }
+        return check.then(isDuplicate => {
+        if (isDuplicate) {
+          duplicateNames.push(file.name)
+          return null
+        }
         if (accepted.length >= MAX_FILE_COUNT) {
-          errorMessage = '書類は最大8件までです'
+          errorMessage = '書類は最大50件までです'
           return null
         }
         return processFile(file)
-          .then(processed => {
+          .then(result => {
+            // sourceFile はハッシュを後から計算するためだけに持つ（API には送らない）
+            const processed = Object.assign({}, result, { sourceSize: file.size, sourceFile: file })
+            if (newHash) processed.sourceHash = newHash
             let totalSize = processed.bytes
             for (const f of accepted) {
               totalSize = totalSize + f.bytes
@@ -613,12 +666,18 @@ export default function ProDocsPage() {
             errorMessage = (err && err.message) || '書類の読み込みに失敗しました'
             return null
           })
+        })
       })
     })
 
     chain.then(() => {
+      const messages = []
+      if (errorMessage) messages.push(errorMessage)
+      if (duplicateNames.length > 0) {
+        messages.push('同じ書類がすでに追加されているため、追加しませんでした：' + duplicateNames.join('、'))
+      }
       setPdfs(accepted)
-      setFileError(errorMessage)
+      setFileError(messages.join(' ／ '))
       setFileProcessing(false)
     })
   }
@@ -1488,7 +1547,7 @@ export default function ProDocsPage() {
           </div>
 
           <div style={{ marginBottom: '24px' }}>
-            <div style={{ fontSize: '12px', color: '#94A3B8', marginBottom: '4px' }}>書類アップロード（最大8ファイル）</div>
+            <div style={{ fontSize: '12px', color: '#94A3B8', marginBottom: '4px' }}>書類アップロード（最大50ファイル）</div>
             <div style={{ fontSize: '11px', color: '#475569', marginBottom: '8px' }}>登記簿・公図・測量図・ハザードマップ・都市計画情報など（PDF・画像に対応）</div>
             <input
               ref={fileInputRef}
