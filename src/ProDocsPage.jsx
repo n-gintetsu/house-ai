@@ -1476,7 +1476,7 @@ export default function ProDocsPage() {
 
     return (
       <div style={{ background: '#111827', border: '1px solid #1E293B', borderRadius: '8px', padding: '16px' }}>
-        <div style={{ fontSize: '11px', color: '#64748B', marginBottom: '4px' }}>{field.label}</div>
+        <div style={{ fontSize: '12px', color: '#E5E7EB', fontWeight: '500', marginBottom: '4px' }}>{field.label}</div>
         {manual ? (
           <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
             <span style={{ fontSize: '14px', color: '#E2E8F0' }}>{optionLabel(field.options, manualText)}</span>
