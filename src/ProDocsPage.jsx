@@ -3,7 +3,9 @@ import { ChevronUp, ChevronDown, ArrowLeft, X } from 'lucide-react'
 import { GROUPS } from '../lib/juusetsu-schema.js'
 import { supabase } from './supabaseClient'
 
-const MAX_TOTAL_FILE_BYTES = 3200000
+const MAX_TOTAL_FILE_BYTES = 20 * 1024 * 1024
+// 書類の置き場所（Supabase Storage のバケット）
+const DOCS_BUCKET = 'juusetsu-docs'
 const COMPANY_PROFILE_KEY = 'juusetsu_company_profile_v1'
 // 自社情報の項目（key は Excel マップの cover の項目名と同じ）
 const COMPANY_FIELDS = [
@@ -117,6 +119,24 @@ function getEntryHash(entry) {
     if (hash) entry.sourceHash = hash
     return hash
   })
+}
+
+// base64 の文字列を、アップロードできる Blob に戻す
+function base64ToBlob(base64, contentType) {
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return new Blob([bytes], { type: contentType })
+}
+
+// Storage のパス「{ユーザーID}/{uploadId}/{ランダムな英数字}.{拡張子}」を作る（ASCII のみ）。形式が決まらなければ null
+const STORAGE_EXTENSIONS = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }
+function buildStoragePath(userId, uploadId, mediaType) {
+  const ext = STORAGE_EXTENSIONS[mediaType]
+  if (!ext || !userId || !uploadId) return null
+  return userId + '/' + uploadId + '/' + crypto.randomUUID() + '.' + ext
 }
 
 function base64Part(dataUrl) {
@@ -346,6 +366,8 @@ export default function ProDocsPage() {
   const [user, setUser] = useState(null)
   const [authChecking, setAuthChecking] = useState(true)
   const [runId, setRunId] = useState('')
+  // 書類のアップロード先のフォルダ。画面を開いたときと、入力画面から新しく生成を始めるときに作り直す
+  const [uploadId, setUploadId] = useState(() => crypto.randomUUID())
   const [apiNeedLogin, setApiNeedLogin] = useState(false)
   const [regenNeedLogin, setRegenNeedLogin] = useState(false)
   const [templateFile, setTemplateFile] = useState(null)
@@ -500,7 +522,7 @@ export default function ProDocsPage() {
             'Content-Type': 'application/json',
             Authorization: 'Bearer ' + token,
           },
-          body: JSON.stringify({ address, propertyType, ageYears, pdfs: encoded, group: groupId, runId: currentRunId })
+          body: JSON.stringify({ address, propertyType, ageYears, pdfs: [], files: encoded, group: groupId, runId: currentRunId })
         })
       })
       .then(r => r.json().catch(() => ({})).then(data => {
@@ -536,16 +558,16 @@ export default function ProDocsPage() {
       })
     }
 
-    // 選択時に変換済みなのでそのまま送る（bytes は送らない）
+    // 書類は追加したときに Storage へアップロード済みなので、置き場所（path）だけを送る
     // 画像化したPDFはページごとに展開する
     const encoded = []
     for (const f of pdfs) {
       if (Array.isArray(f.pages)) {
         f.pages.forEach((p, i) => {
-          encoded.push({ name: f.name + '（' + (i + 1) + 'ページ目）', data: p.data, mediaType: p.mediaType })
+          encoded.push({ name: f.name + '（' + (i + 1) + 'ページ目）', path: p.path, mediaType: p.mediaType })
         })
       } else {
-        encoded.push({ name: f.name, data: f.data, mediaType: f.mediaType })
+        encoded.push({ name: f.name, path: f.path, mediaType: f.mediaType })
       }
     }
 
@@ -609,7 +631,16 @@ export default function ProDocsPage() {
     let errorMessage = ''
     // 中身が同じで追加しなかった書類の名前
     const duplicateNames = []
-    let chain = Promise.resolve()
+    // アップロードに失敗して追加しなかった書類の名前
+    const uploadFailedNames = []
+    // アップロード先のユーザーID（ログイン中のセッションから取る）
+    let userId = ''
+    let chain = supabase.auth.getSession()
+      .then(({ data }) => {
+        const session = data ? data.session : null
+        userId = session && session.user ? session.user.id : ''
+      })
+      .catch(() => { userId = '' })
 
     files.forEach(file => {
       chain = chain.then(() => {
@@ -656,11 +687,18 @@ export default function ProDocsPage() {
               totalSize = totalSize + f.bytes
             }
             if (totalSize > MAX_TOTAL_FILE_BYTES) {
-              errorMessage = '書類の合計サイズが上限（3.2MB）を超えています'
+              errorMessage = '書類の合計サイズが上限（20MB）を超えています'
               return null
             }
-            accepted = accepted.concat([processed])
-            return null
+            return uploadProcessed(processed, userId)
+              .then(uploaded => {
+                accepted = accepted.concat([uploaded])
+                return null
+              })
+              .catch(() => {
+                uploadFailedNames.push(file.name)
+                return null
+              })
           })
           .catch(err => {
             errorMessage = (err && err.message) || '書類の読み込みに失敗しました'
@@ -676,14 +714,63 @@ export default function ProDocsPage() {
       if (duplicateNames.length > 0) {
         messages.push('同じ書類がすでに追加されているため、追加しませんでした：' + duplicateNames.join('、'))
       }
+      if (uploadFailedNames.length > 0) {
+        messages.push('書類のアップロードに失敗しました：' + uploadFailedNames.join('、'))
+      }
       setPdfs(accepted)
       setFileError(messages.join(' ／ '))
       setFileProcessing(false)
     })
   }
 
+  // 変換済みの書類を Storage にアップロードし、path を持たせた形で返す（ページ画像はページごと）。
+  // アップロードが済んだら base64 の data は持ち続けない（送るのは path だけのため）。
+  // 途中で失敗したら、その書類でアップロード済みのページを消してから失敗を返す
+  const uploadProcessed = (processed, userId) => {
+    const uploadOne = (base64, mediaType) => {
+      const path = buildStoragePath(userId, uploadId, mediaType)
+      if (!path) return Promise.reject(new Error('upload_path'))
+      return supabase.storage.from(DOCS_BUCKET)
+        .upload(path, base64ToBlob(base64, mediaType), { contentType: mediaType, upsert: false })
+        .then(({ error }) => {
+          if (error) throw error
+          return path
+        })
+    }
+    if (Array.isArray(processed.pages)) {
+      const pages = []
+      let chain = Promise.resolve()
+      processed.pages.forEach(p => {
+        chain = chain.then(() => uploadOne(p.data, p.mediaType).then(path => {
+          pages.push({ path: path, mediaType: p.mediaType })
+        }))
+      })
+      return chain
+        .then(() => Object.assign({}, processed, { data: '', pages: pages }))
+        .catch(err => {
+          removeStoragePaths(pages.map(p => p.path))
+          throw err
+        })
+    }
+    return uploadOne(processed.data, processed.mediaType)
+      .then(path => Object.assign({}, processed, { data: '', path: path }))
+  }
+
+  // Storage のファイルを消す。失敗しても画面の処理は止めない
+  const removeStoragePaths = (paths) => {
+    const list = paths.filter(p => typeof p === 'string' && p !== '')
+    if (list.length === 0) return
+    Promise.resolve()
+      .then(() => supabase.storage.from(DOCS_BUCKET).remove(list))
+      .catch(() => null)
+  }
+
   const removeFile = (index) => {
     setFileError('')
+    const target = pdfs[index]
+    if (target) {
+      removeStoragePaths(Array.isArray(target.pages) ? target.pages.map(p => p.path) : [target.path])
+    }
     setPdfs(prev => prev.filter((_, i) => i !== index))
   }
 
@@ -1635,6 +1722,8 @@ export default function ProDocsPage() {
                 setRunId(crypto.randomUUID())
                 // 新規生成なので手入力もリセットする（作り直しでは保持する）
                 setManualEdits({})
+                // 書類のアップロード先のフォルダも作り直す（追加済みの書類は、それぞれの path をそのまま使う）
+                setUploadId(crypto.randomUUID())
                 // 物件ごとに違う転記用の入力も戻す（取引態様・建物の種類・自社情報・宅建士の選択・文例集は戻さない）
                 setAttachmentEdits(null)
                 setCoverExplainDate('')
@@ -1853,7 +1942,7 @@ export default function ProDocsPage() {
                 <div style={{ fontSize: '11px', color: '#475569', marginBottom: '4px' }}>まだ書類はありません</div>
               )}
               <div style={{ fontSize: '11px', color: isOverLimit ? '#EF4444' : '#64748B', marginTop: '4px' }}>
-                合計 {formatMb(totalPdfBytes)} / 3.2MB（{pdfs.length}/{MAX_FILE_COUNT}ファイル）
+                合計 {formatMb(totalPdfBytes)} / 20MB（{pdfs.length}/{MAX_FILE_COUNT}ファイル）
               </div>
               {fileError ? (
                 <div style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px' }}>{fileError}</div>
