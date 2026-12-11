@@ -2019,7 +2019,7 @@ export default function ProDocsPage() {
                     />
                   </div>
                   {renderCoverText('買主の氏名', coverBuyerName, setCoverBuyerName, '例：山田 太郎')}
-                  {renderCoverSelect('取引態様', coverDealType, setCoverDealType, ['媒介', '代理', '売主'])}
+                  {renderCoverSelect('取引態様', coverDealType, setCoverDealType, ['媒介', '代理', '売主', '買主'])}
                   {propertyType === '戸建' ? renderCoverSelect('建物の種類', coverBuildingKind, setCoverBuildingKind, ['土地付建物', '借地権付建物']) : null}
                   {renderCoverText('売主の住所', currentSellerAddress(), setCoverSellerAddress, '登記簿の所有者の住所が自動で入ります')}
                   {renderCoverText('売主の氏名', currentSellerName(), setCoverSellerName, '登記簿の所有者の氏名が自動で入ります')}
