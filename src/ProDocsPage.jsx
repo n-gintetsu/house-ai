@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { ChevronUp, ChevronDown, ArrowLeft, X } from 'lucide-react'
+import { ChevronUp, ChevronDown, ArrowLeft, X, FileSpreadsheet, Download } from 'lucide-react'
 import { GROUPS } from '../lib/juusetsu-schema.js'
 import { supabase } from './supabaseClient'
 
@@ -2333,25 +2333,6 @@ export default function ProDocsPage() {
                   onChange={handleTemplateChange}
                 />
 
-                {templateFile ? (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: '#0D1117', borderRadius: '6px', marginBottom: '8px' }}>
-                    <span style={{ fontSize: '13px', color: '#E2E8F0' }}>{templateFile.name}</span>
-                    <button
-                      onClick={() => { setTemplateFile(null); setExportResult(null); setExportError('') }}
-                      style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
-                    >
-                      ×
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    onClick={() => templateInputRef.current ? templateInputRef.current.click() : null}
-                    style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '10px', width: '100%', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: '400', marginBottom: '8px' }}
-                  >
-                    Excelファイルを選択
-                  </button>
-                )}
-
                 <div style={{ marginTop: '16px', marginBottom: '16px' }}>
                   <div style={{ fontSize: '13px', fontWeight: '500', color: '#E2E8F0', marginBottom: '12px' }}>添付書類</div>
                   {(ATTACHMENT_PRESETS[propertyType] || []).map(p => (
@@ -2551,13 +2532,36 @@ export default function ProDocsPage() {
                   </div>
                 </div>
 
-                <button
-                  onClick={handleExport}
-                  disabled={!templateFile || exportLoading}
-                  style={{ background: !templateFile || exportLoading ? '#1E293B' : '#c9a84c', color: !templateFile || exportLoading ? '#64748B' : '#0A0F1E', padding: '10px 24px', width: '100%', borderRadius: '6px', border: 'none', cursor: !templateFile || exportLoading ? 'not-allowed' : 'pointer', fontSize: '14px', fontWeight: '500' }}
-                >
-                  {exportLoading ? '転記中...' : '転記してダウンロード'}
-                </button>
+                {/* 左：Excelファイルを選択（選んだ後はファイル名を表示）／右：転記してダウンロード。狭い画面では折り返して縦に並ぶ */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'stretch' }}>
+                  <div style={{ flex: '1 1 220px', minWidth: 0, display: 'flex', gap: '4px' }}>
+                    <button
+                      onClick={() => templateInputRef.current ? templateInputRef.current.click() : null}
+                      title={templateFile ? templateFile.name + '（押すと選び直せます）' : 'Excelファイルを選択'}
+                      style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', background: 'transparent', border: templateFile ? '1px solid #475569' : '1px dashed #475569', color: templateFile ? '#E2E8F0' : '#94A3B8', padding: '10px 12px', borderRadius: '6px', cursor: 'pointer', fontSize: '14px', fontWeight: '400' }}
+                    >
+                      <FileSpreadsheet size={18} style={{ flexShrink: 0 }} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{templateFile ? templateFile.name : 'Excelファイルを選択'}</span>
+                    </button>
+                    {templateFile ? (
+                      <button
+                        onClick={() => { setTemplateFile(null); setExportResult(null); setExportError('') }}
+                        title="選んだExcelファイルを外す"
+                        style={{ flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#EF4444', background: 'transparent', border: '1px solid #1E293B', borderRadius: '6px', cursor: 'pointer', padding: '0 10px' }}
+                      >
+                        <X size={16} />
+                      </button>
+                    ) : null}
+                  </div>
+                  <button
+                    onClick={handleExport}
+                    disabled={!templateFile || exportLoading}
+                    style={{ flex: '1 1 220px', minWidth: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', background: !templateFile || exportLoading ? '#1E293B' : '#c9a84c', color: !templateFile || exportLoading ? '#64748B' : '#0A0F1E', padding: '10px 24px', borderRadius: '6px', border: 'none', cursor: !templateFile || exportLoading ? 'not-allowed' : 'pointer', fontSize: '14px', fontWeight: '500' }}
+                  >
+                    <Download size={18} style={{ flexShrink: 0 }} />
+                    {exportLoading ? '転記中...' : '転記してダウンロード'}
+                  </button>
+                </div>
 
                 {exportResult ? (
                   <div style={{ marginTop: '10px' }}>
