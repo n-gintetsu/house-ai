@@ -10,7 +10,8 @@ const supabaseAdmin = createClient(
 // 後から1行で変更できるようにここへ集約する
 const MODEL = 'claude-sonnet-4-6'
 const MAX_TOKENS = 3000
-const MAX_TOKENS_GROUP = 4000
+// 参考重説が入ると g4（建物・管理）の返答が4000を超えて途中で切れることがあったため8000にする
+const MAX_TOKENS_GROUP = 8000
 const MAX_FILES = 100
 const ALLOWED_MEDIA_TYPES = [
   'application/pdf',
@@ -454,6 +455,11 @@ ${groupSchema}`
     })
   } catch (e) {
     console.error('[ai_usage_events] insert failed:', e)
+  }
+
+  // 返答が max_tokens で途中で切れた場合は、壊れた JSON を成功として返さずエラーにする（使った分は上で記録済み）
+  if (data && data.stop_reason === 'max_tokens') {
+    return res.status(502).json({ error: 'AIの返答が長すぎて途中で切れました。もう一度お試しください', code: 'max_tokens' })
   }
 
   return res.status(200).json({
