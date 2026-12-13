@@ -527,6 +527,8 @@ export default function ProDocsPage() {
   const [menuCollapsed, setMenuCollapsed] = useState(false)
   const [fileError, setFileError] = useState('')
   const [refFileError, setRefFileError] = useState('')
+  // 参考重説を送った生成が終わったときに出す注意のモーダル（「確認しました」でだけ閉じる）
+  const [referenceNoticeOpen, setReferenceNoticeOpen] = useState(false)
   const [apiError, setApiError] = useState('')
   const [regenLoading, setRegenLoading] = useState(false)
   const [regenError, setRegenError] = useState('')
@@ -775,7 +777,10 @@ export default function ProDocsPage() {
             })
         )
       })
-      return chain
+      // 全グループが終わったら、参考重説を送った回だけ注意のモーダルを出す（先頭グループの失敗で止まったときは出さない）
+      return chain.then(() => {
+        if (referenceEncoded.length > 0) setReferenceNoticeOpen(true)
+      })
     })
   }
 
@@ -1692,12 +1697,15 @@ export default function ProDocsPage() {
     if (typeof text !== 'string' || text === '') return false
     return FIELD_CHECK_WORDS.some(w => text.indexOf(w) !== -1)
   }
+  // 優先順位：修正済（青）＞ 値なし（グレー）＞ 参考重説（紫）＞ 要確認（オレンジ）＞ AI入力済（緑）
   const getFieldColor = (categoryKey, fieldKey, rawValue) => {
     const touched = touchedFields[categoryKey]
     if (touched && touched[fieldKey] === true) return '#3B82F6'
     const isObject = rawValue !== null && rawValue !== undefined && typeof rawValue === 'object'
     const value = isObject ? rawValue.value : rawValue
     if (value === null || value === undefined || String(value).trim() === '') return null
+    // note が「【参考重説より】」で始まる項目は、参考重説から写した値
+    if (isObject && typeof rawValue.note === 'string' && rawValue.note.trim().indexOf('【参考重説より】') === 0) return '#A855F7'
     const checkText = isObject ? rawValue.note : String(value)
     if (hasFieldCheckWord(checkText)) return '#F59E0B'
     return '#10B981'
@@ -2110,6 +2118,29 @@ export default function ProDocsPage() {
   if (screen === 'draft') {
     return (
       <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, display: 'flex', background: '#0A0F1E' }}>
+        {referenceNoticeOpen ? (
+          // 参考重説を使った生成のあとの注意。背景のクリックや Esc では閉じず、「確認しました」でだけ閉じる
+          <div style={{ position: 'fixed', inset: 0, zIndex: 200, background: 'rgba(0, 0, 0, 0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+            <div role="dialog" aria-modal="true" style={{ background: '#111827', border: '1px solid #1E293B', borderRadius: '12px', padding: '24px', maxWidth: '520px', width: '100%', boxSizing: 'border-box', boxShadow: '0 0 30px rgba(201, 168, 76, 0.15)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
+                <span style={{ width: '10px', height: '10px', borderRadius: '50%', background: '#A855F7', display: 'inline-block', flexShrink: 0 }} />
+                <div style={{ fontSize: '16px', fontWeight: '500', color: '#E2E8F0' }}>参考重説から転記した内容について</div>
+              </div>
+              <div style={{ fontSize: '14px', color: '#CBD5E1', lineHeight: '1.8', marginBottom: '12px' }}>
+                参考重説は過去に作成された書類のため、現在の内容と異なっている可能性があります。管理規約の改定、管理費・修繕積立金の変更、法令の改正、登記内容の変更などにより、状況が変わっていることが少なくありません。
+              </div>
+              <div style={{ fontSize: '14px', color: '#CBD5E1', lineHeight: '1.8', marginBottom: '20px' }}>
+                紫色のドットが付いた項目は、参考重説から写した内容です。必ず最新の資料（登記事項証明書・重要事項調査報告書・管理規約・役所調査の結果など）と照らし合わせ、宅建士が確認・修正してください。
+              </div>
+              <button
+                onClick={() => setReferenceNoticeOpen(false)}
+                style={{ background: '#c9a84c', color: '#0A0F1E', fontSize: '14px', fontWeight: '500', padding: '10px 24px', width: '100%', borderRadius: '6px', border: 'none', cursor: 'pointer' }}
+              >
+                確認しました
+              </button>
+            </div>
+          </div>
+        ) : null}
         <button
           onClick={() => setScreen('input')}
           style={{ position: 'fixed', top: '16px', right: '16px', zIndex: 100, background: 'transparent', border: '1px solid #1E293B', color: '#E2E8F0', fontSize: '18px', cursor: 'pointer', borderRadius: '6px', padding: '4px 10px', lineHeight: '1', fontWeight: '400' }}
@@ -2135,7 +2166,7 @@ export default function ProDocsPage() {
             </div>
           ) : null}
 
-          <div style={{ padding: '8px 16px', borderBottom: '1px solid #1E293B', display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <div style={{ padding: '8px 16px', borderBottom: '1px solid #1E293B', display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: '#10B981' }}>
               <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#10B981', display: 'inline-block' }} />
               AI入力済
@@ -2151,6 +2182,10 @@ export default function ProDocsPage() {
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: '#3B82F6' }}>
               <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#3B82F6', display: 'inline-block' }} />
               修正済
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: '#A855F7' }}>
+              <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#A855F7', display: 'inline-block' }} />
+              参考重説
             </span>
           </div>
 
@@ -2249,6 +2284,29 @@ export default function ProDocsPage() {
               ) : (
                 <div style={{ fontSize: '11px', color: '#475569', marginBottom: '4px' }}>まだ書類はありません</div>
               )}
+              {propertyType === 'マンション' && refPdfs.length > 0 ? (
+                <div style={{ marginTop: '8px' }}>
+                  <div style={{ fontSize: '11px', color: '#A855F7', marginBottom: '6px' }}>
+                    {'参考重説（' + (referenceMode === 'same_room' ? '同じ部屋の過去の重説' : '同じマンションの別の部屋の重説') + '）'}
+                  </div>
+                  {refPdfs.map((file, index) => (
+                    <div key={index} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: '#111827', borderRadius: '6px', marginBottom: '4px' }}>
+                      <span style={{ fontSize: '13px', color: '#E2E8F0' }}>
+                        {file.name}
+                        <span style={{ fontSize: '11px', color: '#64748B', marginLeft: '6px' }}>
+                          {Array.isArray(file.pages) ? (file.mediaType === 'application/pdf' ? 'PDF（画像化・' : '画像（左右に分割・') + file.pages.length + '枚）' : file.mediaType === 'application/pdf' ? 'PDF' : '画像'}
+                        </span>
+                      </span>
+                      <button
+                        onClick={() => removeReferenceFile(index)}
+                        style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
               <div style={{ fontSize: '11px', color: isOverLimit ? '#EF4444' : '#64748B', marginTop: '4px' }}>
                 合計 {formatMb(totalPdfBytes)} / 20MB（{totalFileCount}/{MAX_FILE_COUNT}ファイル）
               </div>
