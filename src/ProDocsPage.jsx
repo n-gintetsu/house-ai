@@ -203,6 +203,13 @@ function processPdf(file) {
   })
 }
 
+// pdf.js がスキャン画像（JBIG2・JPEG2000 など）を読むための部品（wasm）の置き場所。
+// public/assets/pdfjs-wasm/ に pdfjs-dist/wasm から必要なファイルをコピーしてある（pdfjs-dist を更新したらコピーし直す）。
+// /assets/ の下は middleware の転送の対象外なので、juusetsu サブドメインでもそのまま読める。末尾の / は pdf.js の決まり
+function pdfjsWasmUrl() {
+  return window.location.origin + '/assets/pdfjs-wasm/'
+}
+
 // pdf.js は大きいので、必要になったときだけ読み込む
 function loadPdfjs() {
   return Promise.all([
@@ -217,7 +224,7 @@ function loadPdfjs() {
 // 大きなPDFは、ページごとにJPEG画像へ変換して送る
 function processLargePdf(file) {
   return Promise.all([loadPdfjs(), file.arrayBuffer()])
-    .then(([pdfjs, buffer]) => pdfjs.getDocument({ data: new Uint8Array(buffer) }).promise)
+    .then(([pdfjs, buffer]) => pdfjs.getDocument({ data: new Uint8Array(buffer), wasmUrl: pdfjsWasmUrl() }).promise)
     .then(doc => {
       const pages = []
       let totalBytes = 0
@@ -356,7 +363,7 @@ function pushReferencePages(canvas, split, labelBase, pages) {
 // 参考重説の PDF は、大きさにかかわらずページごとの画像にする
 function processReferencePdf(file) {
   return Promise.all([loadPdfjs(), file.arrayBuffer()])
-    .then(([pdfjs, buffer]) => pdfjs.getDocument({ data: new Uint8Array(buffer) }).promise)
+    .then(([pdfjs, buffer]) => pdfjs.getDocument({ data: new Uint8Array(buffer), wasmUrl: pdfjsWasmUrl() }).promise)
     .then(doc => {
       const pages = []
       let totalBytes = 0
