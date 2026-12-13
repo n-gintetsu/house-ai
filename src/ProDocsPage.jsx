@@ -2022,7 +2022,8 @@ export default function ProDocsPage() {
 
           <button
             onClick={() => {
-              if (address && propertyType) {
+              // 書類・参考重説の読み込み中は開始しない（読み込みが終わる前の一覧で送ってしまうため）
+              if (address && propertyType && !fileProcessing) {
                 apiCalledRef.current = false
                 setApiError('')
                 setApiNeedLogin(false)
@@ -2055,11 +2056,11 @@ export default function ProDocsPage() {
               border: 'none',
               cursor: 'pointer',
               marginTop: '24px',
-              opacity: address && propertyType ? 1 : 0.4,
-              pointerEvents: address && propertyType ? 'auto' : 'none',
+              opacity: address && propertyType && !fileProcessing ? 1 : 0.4,
+              pointerEvents: address && propertyType && !fileProcessing ? 'auto' : 'none',
             }}
           >
-            AI重説ドラフト生成を開始する
+            {fileProcessing ? '書類を読み込み中です…' : 'AI重説ドラフト生成を開始する'}
           </button>
         </div>
       </div>
@@ -2336,10 +2337,10 @@ export default function ProDocsPage() {
                 </button>
                 <button
                   onClick={handleRegenerate}
-                  disabled={regenLoading || isOverLimit}
-                  style={{ flex: 1, background: regenLoading || isOverLimit ? '#1E293B' : '#c9a84c', color: regenLoading || isOverLimit ? '#64748B' : '#0A0F1E', border: 'none', borderRadius: '6px', padding: '8px', fontSize: '13px', fontWeight: '500', cursor: regenLoading || isOverLimit ? 'not-allowed' : 'pointer' }}
+                  disabled={regenLoading || isOverLimit || fileProcessing}
+                  style={{ flex: 1, background: regenLoading || isOverLimit || fileProcessing ? '#1E293B' : '#c9a84c', color: regenLoading || isOverLimit || fileProcessing ? '#64748B' : '#0A0F1E', border: 'none', borderRadius: '6px', padding: '8px', fontSize: '13px', fontWeight: '500', cursor: regenLoading || isOverLimit || fileProcessing ? 'not-allowed' : 'pointer' }}
                 >
-                  {regenLoading ? '解析中...' : 'この内容で作り直す'}
+                  {regenLoading ? '解析中...' : fileProcessing ? '書類を読み込み中です…' : 'この内容で作り直す'}
                 </button>
               </div>
               <div style={{ fontSize: '11px', color: '#475569', marginTop: '6px' }}>作り直すたびに全ての書類を再解析します</div>
