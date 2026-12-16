@@ -398,7 +398,8 @@ ${groupSchema}`
   const anthropicBody = {
     model: MODEL,
     max_tokens: isGroupMode ? MAX_TOKENS_GROUP : MAX_TOKENS,
-    temperature: 0.2,
+    // 書類から値を写す作業なので、答えのばらつきを抑えるため 0 にする。API version 2026-10-21 以降や Claude 4.7 以降のモデルに上げるときは、temperature を送ると 400 エラーになるので、この行を消すこと
+    temperature: 0,
     // グループ生成時はキャッシュを効かせるため可変情報を含まない共通プロンプトを使う
     system: isGroupMode
       ? COMMON_SYSTEM_PROMPT
