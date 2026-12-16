@@ -535,6 +535,8 @@ export default function ProDocsPage() {
   const [progressDone, setProgressDone] = useState(0)
   const [progressTotal, setProgressTotal] = useState(0)
   const [failedGroups, setFailedGroups] = useState([])
+  // 自動でやり直している最中のグループの id（やり直していないときは空）
+  const [retryingGroup, setRetryingGroup] = useState('')
   const [doneBannerClosed, setDoneBannerClosed] = useState(false)
   const [fileProcessing, setFileProcessing] = useState(false)
   const [user, setUser] = useState(null)
@@ -680,8 +682,27 @@ export default function ProDocsPage() {
     setProgressTotal(GROUPS.length)
     setProgressDone(0)
     setFailedGroups([])
+    setRetryingGroup('')
     setDoneBannerClosed(false)
     const confidences = []
+
+    // AIの返事の本文を JSON として読む。```json の囲みを外して読めないときだけ、
+    // 本文の最初の「{」から最後の「}」までを取り出して読み直す。それでも読めなければ最初の失敗をそのまま投げる
+    const parseDraftText = (text) => {
+      const clean = text.replace(/```json|```/g, '').trim()
+      try {
+        return JSON.parse(clean)
+      } catch (firstErr) {
+        const start = text.indexOf('{')
+        const end = text.lastIndexOf('}')
+        if (start === -1 || end <= start) throw firstErr
+        try {
+          return JSON.parse(text.slice(start, end + 1))
+        } catch (secondErr) {
+          throw firstErr
+        }
+      }
+    }
 
     const runGroup = (groupId, encoded) => {
       // 有効期限切れを避けるため、呼び出し直前に毎回セッションを取り直す
@@ -706,17 +727,43 @@ export default function ProDocsPage() {
               : { address, propertyType, ageYears, pdfs: [], files: encoded, group: groupId, runId: currentRunId }
           )
         })
+          .catch(err => {
+            // 通信そのものの失敗（Failed to fetch など）。エラーはそのまま投げ、種類だけ印を付ける
+            if (err && typeof err === 'object') {
+              err.kind = 'network'
+              throw err
+            }
+            const e = new Error('ドラフト生成に失敗しました')
+            e.kind = 'network'
+            throw e
+          })
       })
       .then(r => r.json().catch(() => ({})).then(data => {
-        if (!r.ok) throw describeApiError(data)
+        if (!r.ok) {
+          const e = describeApiError(data)
+          e.kind = 'http'
+          e.status = r.status
+          e.code = data ? data.code : ''
+          e.stopReason = data && data.stop_reason ? data.stop_reason : (e.code === 'max_tokens' ? 'max_tokens' : '')
+          throw e
+        }
         return data
       }))
       .then(data => {
         // 対象カテゴリが無いグループはサーバーがスキップを返す
         if (data.skipped === true) return
         const text = data.text || ''
-        const clean = text.replace(/```json|```/g, '').trim()
-        const parsed = JSON.parse(clean)
+        let parsed
+        try {
+          parsed = parseDraftText(text)
+        } catch (err) {
+          // 本文が空、または JSON として読めない。エラーはそのまま投げ、原因を出すための情報を付ける
+          err.kind = text.trim() === '' ? 'empty' : 'parse'
+          err.status = 200
+          err.stopReason = data.stop_reason || ''
+          err.rawText = text
+          throw err
+        }
         if (parsed.meta && typeof parsed.meta.confidence === 'number') {
           confidences.push(parsed.meta.confidence)
         }
@@ -738,6 +785,66 @@ export default function ProDocsPage() {
           meta: { confidence: avg, warnings: warnings },
         }))
       })
+    }
+
+    // グループの失敗の原因を console に残す（画面には出さない）
+    const logGroupFailure = (groupId, err, note) => {
+      const raw = err && typeof err.rawText === 'string' ? err.rawText : ''
+      console.error('[pro-docs-draft] グループの生成に失敗しました', {
+        group: groupId,
+        note: note,
+        status: err && err.status ? err.status : null,
+        kind: err && err.kind ? err.kind : 'unknown',
+        code: err && err.code ? err.code : null,
+        stop_reason: err && err.stopReason ? err.stopReason : null,
+        message: err && err.message ? err.message : String(err),
+        text_head: raw.slice(0, 300),
+        text_tail: raw.length > 300 ? raw.slice(-300) : '',
+      })
+    }
+
+    // 自動のやり直しの待ち時間（1回目2秒、2回目8秒）。長さがそのまま最大のやり直し回数になる
+    const RETRY_WAITS = [2000, 8000]
+    const RETRY_HTTP_STATUSES = [429, 500, 503, 529]
+
+    // g2 以降のグループを、失敗したら決まった回数までその場で呼び直す。
+    // 書類・runId は runGroup が最初と同じものを使う。次のグループに進む前に、順番の流れの中で呼び直す
+    const runGroupWithRetry = (groupId, encoded) => {
+      let attempt = 0
+      let maxTokensRetried = 0
+      const tryOnce = () => runGroup(groupId, encoded).catch(err => {
+        let retry = false
+        if (attempt < RETRY_WAITS.length && err && !err.needLogin) {
+          if (err.kind === 'parse' || err.kind === 'empty' || err.kind === 'network') {
+            retry = true
+          } else if (err.kind === 'http' && RETRY_HTTP_STATUSES.indexOf(err.status) !== -1) {
+            retry = true
+          } else if (err.kind === 'http' && err.status === 502 && err.code === 'max_tokens' && maxTokensRetried < 1) {
+            // 返事が途中で切れたときは、同じ指示だとまた切れやすいため1回まで
+            maxTokensRetried = maxTokensRetried + 1
+            retry = true
+          }
+        }
+        if (!retry) {
+          logGroupFailure(groupId, err, attempt > 0 ? 'やり直し' + attempt + '回の後も失敗' : '失敗（やり直しの対象外）')
+          throw err
+        }
+        const wait = RETRY_WAITS[attempt]
+        attempt = attempt + 1
+        logGroupFailure(groupId, err, wait / 1000 + '秒後にやり直します（' + attempt + '回目）')
+        setRetryingGroup(groupId)
+        return new Promise(resolve => setTimeout(resolve, wait)).then(tryOnce)
+      })
+      return tryOnce().then(
+        result => {
+          setRetryingGroup('')
+          return result
+        },
+        err => {
+          setRetryingGroup('')
+          throw err
+        }
+      )
     }
 
     // 書類は追加したときに Storage へアップロード済みなので、置き場所（path）だけを送る
@@ -764,14 +871,18 @@ export default function ProDocsPage() {
       let chain = Promise.resolve()
       GROUPS.forEach((g, index) => {
         chain = chain.then(() =>
-          runGroup(g.id, encoded)
+          // g1 は今までどおりやり直さない（失敗は全体の失敗）。g2 以降は失敗したら自動でやり直す
+          (index === 0 ? runGroup(g.id, encoded) : runGroupWithRetry(g.id, encoded))
             .then(() => {
               setProgressDone(index + 1)
               if (index === 0 && onFirstGroupDone) onFirstGroupDone()
             })
             .catch(err => {
               // 先頭グループの失敗は全体の失敗として扱う（画面遷移の判断に使う）
-              if (index === 0) throw err
+              if (index === 0) {
+                logGroupFailure(g.id, err, '先頭グループの失敗（やり直さない）')
+                throw err
+              }
               setFailedGroups(prev => prev.concat([g.id]))
               setProgressDone(index + 1)
             })
@@ -1751,7 +1862,7 @@ export default function ProDocsPage() {
     if (progressDone < progressTotal) {
       return (
         <div style={{ background: '#1a1505', border: '1px solid #D4AF37', color: '#D4AF37', padding: '8px 12px', borderRadius: '6px', fontSize: '12px', marginBottom: '16px' }}>
-          AIが書類を読み取り中です（{progressDone}/{progressTotal}）… 完了までこのままお待ちください
+          AIが書類を読み取り中です（{progressDone}/{progressTotal}）… 完了までこのままお待ちください{retryingGroup !== '' ? '（読み直しています）' : ''}
         </div>
       )
     }
