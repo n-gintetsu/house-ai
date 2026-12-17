@@ -533,6 +533,53 @@ function replaceRunInUrl(runIdValue) {
   }
 }
 
+// 新しい流れ：宅建士の手入力などを保存する表（juusetsu_edits）。edits の形が変わったら EDITS_VERSION を上げる
+const EDITS_TABLE = 'juusetsu_edits'
+const EDITS_VERSION = 1
+// 変更が止まってから保存するまでの時間
+const EDITS_SAVE_DELAY_MS = 2000
+
+// 保存する書類の一覧。data・sourceFile（File）など大きいものは入れず、Storage の path と大きさ・ハッシュだけにする
+function toSavedDocList(list) {
+  return list.map(f => {
+    const o = { name: f.name, mediaType: f.mediaType }
+    if (Array.isArray(f.pages)) {
+      o.pages = f.pages.map(p => (p.label ? { path: p.path, mediaType: p.mediaType, label: p.label } : { path: p.path, mediaType: p.mediaType }))
+    } else {
+      o.path = f.path
+    }
+    if (typeof f.bytes === 'number') o.bytes = f.bytes
+    if (typeof f.sourceSize === 'number') o.sourceSize = f.sourceSize
+    if (typeof f.sourceHash === 'string') o.sourceHash = f.sourceHash
+    return o
+  })
+}
+
+// 保存してあった書類の一覧を、画面の一覧の形に戻す。読めないときは null
+function fromSavedDocList(list) {
+  if (!Array.isArray(list)) return null
+  const out = []
+  for (const f of list) {
+    if (!f || typeof f !== 'object' || typeof f.name !== 'string') continue
+    // ページごとに画像化した PDF は、ページの側に mediaType を持つ（1つにまとめた側の mediaType は使わない）
+    const entry = { name: f.name, mediaType: typeof f.mediaType === 'string' ? f.mediaType : undefined, data: '' }
+    if (Array.isArray(f.pages)) {
+      entry.pages = f.pages
+        .filter(p => p && typeof p === 'object' && typeof p.path === 'string' && typeof p.mediaType === 'string')
+        .map(p => (typeof p.label === 'string' && p.label !== '' ? { path: p.path, mediaType: p.mediaType, label: p.label } : { path: p.path, mediaType: p.mediaType }))
+    } else if (typeof f.path === 'string' && typeof f.mediaType === 'string') {
+      entry.path = f.path
+    } else {
+      continue
+    }
+    entry.bytes = typeof f.bytes === 'number' ? f.bytes : 0
+    if (typeof f.sourceSize === 'number') entry.sourceSize = f.sourceSize
+    if (typeof f.sourceHash === 'string') entry.sourceHash = f.sourceHash
+    out.push(entry)
+  }
+  return out
+}
+
 function formatMb(bytes) {
   return (bytes / 1000000).toFixed(1) + 'MB'
 }
@@ -587,6 +634,9 @@ export default function ProDocsPage() {
   const [isBeta] = useState(() => new URLSearchParams(window.location.search).get('beta') !== '0')
   // 新しい流れで生成中か（生成中は書類を外せない）。今の流れでは常に false
   const [serverGenerating, setServerGenerating] = useState(false)
+  // 新しい流れ：手入力などを保存してよい run（変わったら保存の useEffect を動かす）と、保存に失敗したか
+  const [editsSaveRun, setEditsSaveRun] = useState('')
+  const [editsSaveError, setEditsSaveError] = useState(false)
   const [templateFile, setTemplateFile] = useState(null)
   const [exportLoading, setExportLoading] = useState(false)
   const [exportError, setExportError] = useState('')
@@ -632,6 +682,21 @@ export default function ProDocsPage() {
   const serverRunSeqRef = useRef(0)
   const serverPollRef = useRef(null)
   const serverMountedRef = useRef(true)
+  // 新しい流れ：宅建士の手入力などの保存。
+  // 保存してよい run（受付が 202／409 を返した run、開き直しでは juusetsu_edits を読み終わった run）だけに保存する
+  const editsSaveRunRef = useRef('')
+  // まだ保存していない最新の内容（run ごと）、保存し終わった内容（run ごと・同じなら保存しない）
+  const editsQueueRef = useRef({})
+  const editsSavedJsonRef = useRef({})
+  const editsTimerRef = useRef(null)
+  const editsSavingRef = useRef(false)
+  // 読み込み中か、読み込みに失敗した run（読み終わるまで保存しない）
+  const editsLoadRef = useRef('')
+  const editsLoadFailedRef = useRef('')
+  // 読み込んだ直後の1回は保存しない run（読み込んだ内容をそのまま書き戻さないため）
+  const editsSkipRef = useRef('')
+  // 今の画面の runId（読み込みが終わったときに、別の生成に替わっていないかを見る）
+  const editsCurrentRunRef = useRef('')
 
   const logs = ['書類受付中...', '登記簿解析中...', '管理規約解析中...', '用途地域確認中...', 'ハザード情報取得中...', 'ドラフト生成中...']
 
@@ -1166,6 +1231,8 @@ export default function ProDocsPage() {
             started = true
             // 再読み込みしても開き直せるように、URL に run を入れる（ほかの query はそのまま）
             replaceRunInUrl(currentRunId)
+            // 受付に行ができたので、手入力などをこの run に保存してよいことにする
+            openEditsSave(currentRunId)
             schedule()
             return
           }
@@ -1241,6 +1308,141 @@ export default function ProDocsPage() {
     return refs.length > 0 && data.status !== 'done' && data.status !== 'failed'
   }
 
+  // 新しい流れ：juusetsu_edits に保存する中身（チャット・Excel のひな形・書き出しの結果・自社情報・文例集は入れない）
+  const buildEditsPayload = () => ({
+    version: EDITS_VERSION,
+    manualEdits: manualEdits,
+    touchedFields: touchedFields,
+    cover: {
+      explainDate: coverExplainDate,
+      buyerName: coverBuyerName,
+      dealType: coverDealType,
+      buildingKind: coverBuildingKind,
+      sellerAddress: coverSellerAddress,
+      sellerName: coverSellerName,
+    },
+    attachmentEdits: attachmentEdits,
+    pdfs: toSavedDocList(pdfs),
+    refPdfs: toSavedDocList(refPdfs),
+  })
+
+  // 待っている内容を1件ずつ保存する（同時に2回は保存しない。保存中に来た変更は、終わってから続けて保存する）
+  const processEditsQueue = () => {
+    if (editsSavingRef.current) return
+    const ids = Object.keys(editsQueueRef.current)
+    if (ids.length === 0) return
+    const id = ids[0]
+    const snap = editsQueueRef.current[id]
+    delete editsQueueRef.current[id]
+    const json = JSON.stringify(snap)
+    if (editsSavedJsonRef.current[id] === json) {
+      processEditsQueue()
+      return
+    }
+    editsSavingRef.current = true
+    let failed = false
+    supabase.auth.getSession()
+      .then(({ data }) => {
+        const session = data ? data.session : null
+        const userId = session && session.user ? session.user.id : ''
+        if (!userId) throw new Error('no_session')
+        return supabase.from(EDITS_TABLE).upsert(
+          { run_id: id, user_id: userId, edits: snap, updated_at: new Date().toISOString() },
+          { onConflict: 'run_id' }
+        )
+      })
+      .then(res => {
+        if (res && res.error) throw res.error
+        editsSavedJsonRef.current[id] = json
+        if (serverMountedRef.current) setEditsSaveError(false)
+      })
+      .catch(() => {
+        // 失敗したら表示を出し、次の変更（か画面が隠れたとき）にもう一度保存する。新しい内容が待っていれば、そちらを保存する
+        failed = true
+        if (!editsQueueRef.current[id]) editsQueueRef.current[id] = snap
+        if (serverMountedRef.current) setEditsSaveError(true)
+      })
+      .then(() => {
+        editsSavingRef.current = false
+        if (!failed) processEditsQueue()
+      })
+  }
+
+  // 変更が止まってから2秒後に保存する
+  const scheduleEditsSave = () => {
+    if (editsTimerRef.current) clearTimeout(editsTimerRef.current)
+    editsTimerRef.current = setTimeout(() => {
+      editsTimerRef.current = null
+      processEditsQueue()
+    }, EDITS_SAVE_DELAY_MS)
+  }
+
+  // 待たずにすぐ保存する（画面が隠れたとき・pagehide・画面を離れたとき）
+  const flushEditsSave = () => {
+    if (editsTimerRef.current) {
+      clearTimeout(editsTimerRef.current)
+      editsTimerRef.current = null
+    }
+    processEditsQueue()
+  }
+
+  // 受付が 202／409 を返して runId が決まったら、その run に保存してよいことにする（開き直しで読み込み中・読み込みに失敗した run は除く）
+  const openEditsSave = (id) => {
+    if (!id || editsLoadRef.current === id) return
+    editsSaveRunRef.current = id
+    setEditsSaveRun(id)
+  }
+
+  // 保存してあった edits を画面の state に戻す（形の版が違うときは戻さない）
+  const applySavedEdits = (saved) => {
+    const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+    if (!isObj(saved) || saved.version !== EDITS_VERSION) return
+    if (isObj(saved.manualEdits)) setManualEdits(saved.manualEdits)
+    if (isObj(saved.touchedFields)) setTouchedFields(saved.touchedFields)
+    if (isObj(saved.cover)) {
+      const c = saved.cover
+      setCoverExplainDate(typeof c.explainDate === 'string' ? c.explainDate : '')
+      setCoverBuyerName(typeof c.buyerName === 'string' ? c.buyerName : '')
+      if (typeof c.dealType === 'string') setCoverDealType(c.dealType)
+      if (typeof c.buildingKind === 'string') setCoverBuildingKind(c.buildingKind)
+      setCoverSellerAddress(typeof c.sellerAddress === 'string' ? c.sellerAddress : null)
+      setCoverSellerName(typeof c.sellerName === 'string' ? c.sellerName : null)
+    }
+    const a = saved.attachmentEdits
+    if (a === null || (isObj(a) && isObj(a.preset) && Array.isArray(a.extra))) setAttachmentEdits(a)
+    // 書類の一覧は、保存してあれば元の形（PDF をページごとにまとめた形）で戻す
+    const docs = fromSavedDocList(saved.pdfs)
+    if (docs) setPdfs(docs)
+    const refs = fromSavedDocList(saved.refPdfs)
+    if (refs) setRefPdfs(refs)
+  }
+
+  // 開き直し：juusetsu_edits の行を読み、保存してあったものを戻す。読み終わる（行がない場合も含む）までは保存しない
+  const loadSavedEdits = (id) => {
+    editsLoadRef.current = id
+    editsLoadFailedRef.current = ''
+    Promise.resolve()
+      .then(() => supabase.from(EDITS_TABLE).select('edits').eq('run_id', id).limit(1))
+      .then(res => {
+        if (res && res.error) throw res.error
+        if (!serverMountedRef.current || editsLoadRef.current !== id) return
+        editsLoadRef.current = ''
+        // 読み込みの間に新しい生成に替わっていたら、戻さない
+        if (editsCurrentRunRef.current !== id) return
+        const row = res && Array.isArray(res.data) && res.data.length > 0 ? res.data[0] : null
+        if (row) applySavedEdits(row.edits)
+        editsSkipRef.current = id
+        editsSaveRunRef.current = id
+        setEditsSaveRun(id)
+      })
+      .catch(() => {
+        if (!serverMountedRef.current || editsLoadRef.current !== id) return
+        // 読めなかったときは保存しない（読み込みは次の変更のときにやり直す）
+        editsLoadFailedRef.current = id
+        setEditsSaveError(true)
+      })
+  }
+
   // 新しい流れ：URL に run があれば、画面を開いたときに1回だけその生成を開き直す（?beta=0 のときは run を無視する）。
   // 受付（/api/pro-docs-start）は呼ばず、進み具合を聞くところから続ける
   useEffect(() => {
@@ -1252,7 +1454,13 @@ export default function ProDocsPage() {
     setRunId(savedRunId)
     setLogIndex(logs.length - 1)
     setScreen('analyzing')
-    followServerRun(savedRunId, () => { setScreen('draft') }, { onFirstStatus: restoreFromStatus })
+    // 最初の返事で住所などを戻したあと、juusetsu_edits を読んで手入力などを戻す
+    const onFirstStatus = (data) => {
+      const referenceSent = restoreFromStatus(data)
+      loadSavedEdits(savedRunId)
+      return referenceSent
+    }
+    followServerRun(savedRunId, () => { setScreen('draft') }, { onFirstStatus: onFirstStatus })
       .catch(err => {
         if (err && err.notFound) {
           // 見つからない（他人の runId・消えた生成）ときは、URL から run を外して入力画面にする
@@ -1268,6 +1476,40 @@ export default function ProDocsPage() {
         setScreen('input')
       })
     // 画面を開いたときに1回だけ動かす（isBeta と URL は途中で変わらない）
+  }, [])
+
+  // 新しい流れ：手入力などが変わったら、変更が止まってから2秒後に保存する（保存してよい run のときだけ）
+  useEffect(() => {
+    if (!isBeta) return
+    editsCurrentRunRef.current = runId
+    // 開き直しの読み込みに失敗していた run は、保存せずに読み込みをやり直す
+    if (runId && editsLoadFailedRef.current === runId) {
+      loadSavedEdits(runId)
+      return
+    }
+    if (!runId || runId !== editsSaveRun || editsSaveRunRef.current !== runId) return
+    const snap = buildEditsPayload()
+    if (editsSkipRef.current === runId) {
+      // 読み込んだ直後：読み込んだ内容は保存済みとして扱い、書き戻さない
+      editsSkipRef.current = ''
+      editsSavedJsonRef.current[runId] = JSON.stringify(snap)
+      return
+    }
+    editsQueueRef.current[runId] = snap
+    scheduleEditsSave()
+  }, [runId, editsSaveRun, manualEdits, touchedFields, coverExplainDate, coverBuyerName, coverDealType, coverBuildingKind, coverSellerAddress, coverSellerName, attachmentEdits, pdfs, refPdfs])
+
+  // 新しい流れ：画面が隠れたとき・pagehide・画面を離れたときは、待たずにすぐ保存する
+  useEffect(() => {
+    if (!isBeta) return
+    const onEditsHidden = () => { if (document.hidden) flushEditsSave() }
+    document.addEventListener('visibilitychange', onEditsHidden)
+    window.addEventListener('pagehide', flushEditsSave)
+    return () => {
+      document.removeEventListener('visibilitychange', onEditsHidden)
+      window.removeEventListener('pagehide', flushEditsSave)
+      flushEditsSave()
+    }
   }, [])
 
   useEffect(() => {
@@ -2641,6 +2883,9 @@ export default function ProDocsPage() {
           <div style={{ padding: '16px', borderBottom: '1px solid #1E293B' }}>
             <div style={{ fontSize: '12px', color: '#D4AF37' }}>AI重説ドラフト</div>
             <div style={{ fontSize: '11px', color: '#64748B', marginTop: '4px' }}>{address}</div>
+            {isBeta && editsSaveError ? (
+              <div style={{ fontSize: '11px', color: '#EF4444', marginTop: '6px' }}>手入力を保存できませんでした。通信を確認してください</div>
+            ) : null}
           </div>
 
           {draft ? (
@@ -3150,12 +3395,6 @@ export default function ProDocsPage() {
                 {propertyType === '戸建' ? (
                   <div style={{ fontSize: '11px', color: '#64748B', marginTop: '10px' }}>
                     建物が4階以上ある場合、床面積は転記されません。手入力してください。
-                  </div>
-                ) : null}
-
-                {propertyType === 'マンション' ? (
-                  <div style={{ fontSize: '11px', color: '#64748B', marginTop: '10px' }}>
-                    滞納額は転記されません。手入力してください。
                   </div>
                 ) : null}
 
