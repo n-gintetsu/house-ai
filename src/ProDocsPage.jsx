@@ -496,6 +496,26 @@ function describeApiError(data) {
   return new Error((data && data.error) || 'ドラフト生成に失敗しました')
 }
 
+// 新しい流れ（URL に ?beta=1 が付いているときだけ）：サーバーで最後まで作り、進み具合を聞く間隔と、聞くのをやめるまでの上限
+const SERVER_POLL_MS = 3000
+const SERVER_MAX_WAIT_MS = 40 * 60 * 1000
+
+// 新しい流れで受付に送る書類の一覧。generateDraft の中の encodeList と同じ中身（画像化したPDFはページごとに展開する）
+function encodeDocListForServer(list) {
+  const out = []
+  for (const f of list) {
+    if (Array.isArray(f.pages)) {
+      f.pages.forEach((p, i) => {
+        // 参考重説のページは label（例: 3ページ目・左）を使う。書類のページには label がない
+        out.push({ name: f.name + '（' + (p.label ? p.label : (i + 1) + 'ページ目') + '）', path: p.path, mediaType: p.mediaType })
+      })
+    } else {
+      out.push({ name: f.name, path: f.path, mediaType: f.mediaType })
+    }
+  }
+  return out
+}
+
 function formatMb(bytes) {
   return (bytes / 1000000).toFixed(1) + 'MB'
 }
@@ -546,6 +566,10 @@ export default function ProDocsPage() {
   const [uploadId, setUploadId] = useState(() => crypto.randomUUID())
   const [apiNeedLogin, setApiNeedLogin] = useState(false)
   const [regenNeedLogin, setRegenNeedLogin] = useState(false)
+  // URL に ?beta=1 が付いているときだけ新しい流れ（サーバーで最後まで作る）を使う。画面を開いたときに1回だけ決め、途中で変えない
+  const [isBeta] = useState(() => new URLSearchParams(window.location.search).get('beta') === '1')
+  // 新しい流れで生成中か（生成中は書類を外せない）。今の流れでは常に false
+  const [serverGenerating, setServerGenerating] = useState(false)
   const [templateFile, setTemplateFile] = useState(null)
   const [exportLoading, setExportLoading] = useState(false)
   const [exportError, setExportError] = useState('')
@@ -587,6 +611,10 @@ export default function ProDocsPage() {
   const templateInputRef = useRef(null)
   const chatEndRef = useRef(null)
   const apiCalledRef = useRef(false)
+  // 新しい流れ：最後に始めた生成の番号、今聞いている流れ（stop で止める）、画面が出ているか
+  const serverRunSeqRef = useRef(0)
+  const serverPollRef = useRef(null)
+  const serverMountedRef = useRef(true)
 
   const logs = ['書類受付中...', '登記簿解析中...', '管理規約解析中...', '用途地域確認中...', 'ハザード情報取得中...', 'ドラフト生成中...']
 
@@ -895,6 +923,246 @@ export default function ProDocsPage() {
     })
   }
 
+  // 新しい流れ（URL に ?beta=1 が付いているときだけ）。generateDraft と同じ約束で動く：
+  // Promise を返す／g1 が終わったら onFirstGroupDone を呼ぶ／g1 が失敗したら Error で失敗を返す／全部終わったら完了する。
+  // 受付（/api/pro-docs-start）に頼むとサーバーが最後まで作るので、画面は進み具合（/api/pro-docs-status）を聞いて同じ state に写す。
+  // opts.fresh が true（入力画面からの新しい生成）のときは下書きを空から始める
+  const generateDraftServer = (onFirstGroupDone, opts) => {
+    const fresh = !!(opts && opts.fresh === true)
+    const currentRunId = runId || crypto.randomUUID()
+    if (currentRunId !== runId) setRunId(currentRunId)
+
+    // 前の生成の聞き方は止める（最後に始めた生成だけが画面を変える）
+    if (serverPollRef.current) serverPollRef.current.stop()
+    serverRunSeqRef.current = serverRunSeqRef.current + 1
+    const seq = serverRunSeqRef.current
+    const isCurrent = () => serverMountedRef.current && serverRunSeqRef.current === seq
+
+    setProgressTotal(GROUPS.length)
+    setProgressDone(0)
+    setFailedGroups([])
+    setRetryingGroup('')
+    setDoneBannerClosed(false)
+    if (fresh) setDraft(null)
+    setServerGenerating(true)
+
+    const encoded = encodeDocListForServer(pdfs)
+    // 参考重説はマンションのときだけ送る。送らないときは今の流れの g1 と同じ中身（group を除く）にする
+    const referenceEncoded = propertyType === 'マンション' && refPdfs.length > 0 ? encodeDocListForServer(refPdfs) : []
+    const startBody = referenceEncoded.length > 0
+      ? { address, propertyType, ageYears, pdfs: [], files: encoded, runId: currentRunId, referenceFiles: referenceEncoded, referenceMode: referenceMode }
+      : { address, propertyType, ageYears, pdfs: [], files: encoded, runId: currentRunId }
+
+    // 有効期限切れを避けるため、呼び出し直前に毎回セッションを取り直す
+    const getToken = () => supabase.auth.getSession().then(({ data }) => {
+      const session = data ? data.session : null
+      const token = session ? session.access_token : ''
+      if (!token) {
+        const e = new Error('ログインの有効期限が切れました。再度ログインしてください')
+        e.needLogin = true
+        throw e
+      }
+      return token
+    })
+
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let started = false
+      let inFlight = false
+      let timer = null
+      let firstDone = false
+      let lastKey = ''
+      let lastGroupsDone = []
+      let lastFailed = []
+      const startedAt = Date.now()
+
+      const onWake = () => {
+        // スリープからの復帰・通信の回復では、待たずにすぐ1回聞く（聞いている最中なら聞かない）
+        if (settled || !started || inFlight) return
+        if (document.hidden) return
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        pollOnce()
+      }
+      const finish = (err) => {
+        if (settled) return
+        settled = true
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        document.removeEventListener('visibilitychange', onWake)
+        window.removeEventListener('online', onWake)
+        if (serverPollRef.current === handle) serverPollRef.current = null
+        // 止められた（後の生成に替わった・画面を離れた）ときは、画面を変えずに静かに終える
+        if (!isCurrent()) {
+          resolve()
+          return
+        }
+        setServerGenerating(false)
+        if (err) reject(err)
+        else resolve()
+      }
+      const handle = { stop: () => finish(null) }
+      serverPollRef.current = handle
+      document.addEventListener('visibilitychange', onWake)
+      window.addEventListener('online', onWake)
+
+      const schedule = () => {
+        if (settled) return
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          timer = null
+          pollOnce()
+        }, SERVER_POLL_MS)
+      }
+
+      // g1 の後で続けられなくなったときは、まだ終わっていないグループを失敗にして完了とする（下書き画面のまま）
+      const completeWithRest = (groupsDone, failed) => {
+        const rest = GROUPS.map(g => g.id).filter(id => groupsDone.indexOf(id) === -1 && failed.indexOf(id) === -1)
+        setFailedGroups(failed.concat(rest))
+        setProgressDone(GROUPS.length)
+        if (referenceEncoded.length > 0) setReferenceNoticeOpen(true)
+        finish(null)
+      }
+      // 続けられなくなったとき：g1 の前なら全体の失敗、g1 の後なら残りを失敗にして完了
+      const stopWith = (err) => {
+        if (!firstDone) {
+          finish(err)
+          return
+        }
+        if (err && err.needLogin) {
+          setRegenError(err.message)
+          setRegenNeedLogin(true)
+        }
+        completeWithRest(lastGroupsDone, lastFailed)
+      }
+
+      const applyStatus = (data) => {
+        const groupsDone = Array.isArray(data.groups_done) ? data.groups_done : []
+        const failed = Array.isArray(data.failed_groups) ? data.failed_groups : []
+        const g1Done = groupsDone.indexOf(GROUPS[0].id) !== -1
+        lastGroupsDone = groupsDone
+        lastFailed = failed
+        // サーバーは下書きを groups_done・failed_groups と同じ書き込みで保存するので、この2つが変わったときだけ写す
+        const key = JSON.stringify([groupsDone, failed])
+        if (key !== lastKey) {
+          lastKey = key
+          // サーバーが今の流れと同じ方法で足し合わせた下書きを、そのまま使う（手入力は manualEdits にあるので消えない）
+          if (g1Done && data.draft) setDraft(data.draft)
+          setFailedGroups(failed)
+          setProgressDone(groupsDone.length)
+        }
+        if (g1Done && !firstDone) {
+          firstDone = true
+          if (onFirstGroupDone) onFirstGroupDone()
+        }
+        if (data.status === 'done') {
+          if (referenceEncoded.length > 0) setReferenceNoticeOpen(true)
+          finish(null)
+          return
+        }
+        if (data.status === 'failed') {
+          if (!g1Done) {
+            // 先頭グループの失敗は全体の失敗（今の流れと同じく、入力画面に戻してエラーを出す）
+            const message = data.error && typeof data.error.message === 'string' && data.error.message !== '' ? data.error.message : 'ドラフト生成に失敗しました'
+            finish(new Error(message))
+            return
+          }
+          // g1 の後で止まったときは、まだ終わっていないグループを失敗にして完了とする
+          completeWithRest(groupsDone, failed)
+          return
+        }
+        schedule()
+      }
+
+      const pollOnce = () => {
+        if (settled || inFlight) return
+        if (!isCurrent()) {
+          finish(null)
+          return
+        }
+        if (Date.now() - startedAt > SERVER_MAX_WAIT_MS) {
+          stopWith(new Error('ドラフト生成に失敗しました'))
+          return
+        }
+        inFlight = true
+        getToken()
+          .then(token => fetch('/api/pro-docs-status?runId=' + encodeURIComponent(currentRunId), {
+            method: 'GET',
+            headers: { Authorization: 'Bearer ' + token },
+            cache: 'no-store',
+          }))
+          .then(r => r.json().catch(() => ({})).then(data => ({ r: r, data: data })))
+          .then(({ r, data }) => {
+            inFlight = false
+            if (settled) return
+            if (r.status === 401) {
+              stopWith(describeApiError(data))
+              return
+            }
+            if (r.status === 404) {
+              stopWith(new Error('ドラフト生成に失敗しました'))
+              return
+            }
+            // 一時的な失敗（500 など）は、次の回で聞き直す
+            if (!r.ok) {
+              schedule()
+              return
+            }
+            applyStatus(data || {})
+          }, err => {
+            inFlight = false
+            if (settled) return
+            if (err && err.needLogin) {
+              stopWith(err)
+              return
+            }
+            // 通信の失敗は、次の回で聞き直す
+            schedule()
+          })
+      }
+
+      getToken()
+        .then(token => fetch('/api/pro-docs-start', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + token,
+          },
+          body: JSON.stringify(startBody),
+        }))
+        .then(r => r.json().catch(() => ({})).then(data => {
+          if (settled) return
+          // 202 は受付済み。409 already_running は同じ runId がまだ動いているので、エラーにせずその進み具合を聞く
+          if (r.status === 202 || (r.status === 409 && data && data.code === 'already_running')) {
+            started = true
+            schedule()
+            return
+          }
+          finish(describeApiError(data))
+        }))
+        .catch(err => {
+          if (settled) return
+          finish(err instanceof Error ? err : new Error('ドラフト生成に失敗しました'))
+        })
+    })
+  }
+
+  // 生成の入口。?beta=1 のときだけ新しい流れを使い、それ以外は今の generateDraft をそのまま呼ぶ
+  const runGenerate = isBeta ? generateDraftServer : generateDraft
+
+  // 新しい流れ：画面を離れたら聞くのをやめ、タイマーと登録を消す（StrictMode の付け直しでも、付け直したときに戻す）
+  useEffect(() => {
+    serverMountedRef.current = true
+    return () => {
+      serverMountedRef.current = false
+      if (serverPollRef.current) serverPollRef.current.stop()
+    }
+  }, [])
+
   useEffect(() => {
     if (screen !== 'analyzing') return
     if (logIndex < logs.length - 1) {
@@ -904,7 +1172,7 @@ export default function ProDocsPage() {
     if (apiCalledRef.current) return
     apiCalledRef.current = true
     const timer = setTimeout(() => {
-      generateDraft(() => { setScreen('draft') })
+      runGenerate(() => { setScreen('draft') }, { fresh: true })
       .catch(err => {
         setApiError((err && err.message) || 'ドラフト生成に失敗しました')
         setApiNeedLogin(err && err.needLogin === true)
@@ -1078,6 +1346,7 @@ export default function ProDocsPage() {
   }
 
   const removeFile = (index) => {
+    if (isBeta && serverGenerating) { setFileError('生成中は書類を外せません。完了してからお試しください'); return }
     setFileError('')
     const target = pdfs[index]
     if (target) {
@@ -1087,6 +1356,7 @@ export default function ProDocsPage() {
   }
 
   const removeReferenceFile = (index) => {
+    if (isBeta && serverGenerating) { setFileError('生成中は書類を外せません。完了してからお試しください'); return }
     setRefFileError('')
     const target = refPdfs[index]
     if (target) {
@@ -1100,7 +1370,7 @@ export default function ProDocsPage() {
     setRegenLoading(true)
     setRegenError('')
     setRegenNeedLogin(false)
-    generateDraft()
+    runGenerate()
       .then(() => { setRegenLoading(false) })
       .catch(err => {
         setRegenError((err && err.message) || 'ドラフト生成に失敗しました')
@@ -2029,7 +2299,7 @@ export default function ProDocsPage() {
                     </span>
                     <button
                       onClick={() => removeFile(index)}
-                      style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
+                      style={isBeta && serverGenerating ? { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'not-allowed', fontSize: '14px', opacity: 0.4 } : { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
                     >
                       ×
                     </button>
@@ -2091,7 +2361,7 @@ export default function ProDocsPage() {
                   </span>
                   <button
                     onClick={() => removeReferenceFile(index)}
-                    style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
+                    style={isBeta && serverGenerating ? { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'not-allowed', fontSize: '14px', opacity: 0.4 } : { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
                   >
                     ×
                   </button>
@@ -2386,7 +2656,7 @@ export default function ProDocsPage() {
                       </span>
                       <button
                         onClick={() => removeFile(index)}
-                        style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
+                        style={isBeta && serverGenerating ? { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'not-allowed', fontSize: '14px', opacity: 0.4 } : { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
                       >
                         ×
                       </button>
@@ -2411,7 +2681,7 @@ export default function ProDocsPage() {
                       </span>
                       <button
                         onClick={() => removeReferenceFile(index)}
-                        style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
+                        style={isBeta && serverGenerating ? { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'not-allowed', fontSize: '14px', opacity: 0.4 } : { color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '14px' }}
                       >
                         ×
                       </button>
