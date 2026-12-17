@@ -24,6 +24,23 @@ function readRunId(req) {
   }
 }
 
+// 受付のときの入力（開き直しで画面に戻すため）。返すのは決まった項目だけにし、書類は name・path・mediaType だけにする
+// （worker_token・user_id などのジョブの内側の値は返さない）
+function publicRequest(request) {
+  if (!request || typeof request !== 'object') return null
+  const pickFiles = (list) => (Array.isArray(list) ? list : [])
+    .filter((f) => f && typeof f === 'object')
+    .map((f) => ({ name: f.name, path: f.path, mediaType: f.mediaType }))
+  return {
+    address: request.address,
+    propertyType: request.propertyType,
+    ageYears: request.ageYears,
+    files: pickFiles(request.files),
+    referenceFiles: pickFiles(request.referenceFiles),
+    referenceMode: request.referenceMode,
+  }
+}
+
 /**
  * Vercel Serverless Function: GET /api/pro-docs-status?runId=...
  * AI重説ドラフトの生成の進み具合を返す。本人の行だけ（本人以外の runId は 404）。
@@ -110,5 +127,6 @@ export default async function handler(req, res) {
     error: decodeJobError(row.error),
     resumed: resumed,
     updated_at: row.updated_at || null,
+    request: publicRequest(row.request),
   })
 }

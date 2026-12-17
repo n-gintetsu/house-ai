@@ -516,6 +516,23 @@ function encodeDocListForServer(list) {
   return out
 }
 
+// 新しい流れ：URL の run（開き直しに使う runId）を入れ替える。空なら外す。ほかの query と # はそのまま残す
+function replaceRunInUrl(runIdValue) {
+  try {
+    const url = new URL(window.location.href)
+    if (runIdValue) {
+      if (url.searchParams.get('run') === runIdValue) return
+      url.searchParams.set('run', runIdValue)
+    } else {
+      if (!url.searchParams.has('run')) return
+      url.searchParams.delete('run')
+    }
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash)
+  } catch {
+    // URL を書き換えられなくても生成は続ける
+  }
+}
+
 function formatMb(bytes) {
   return (bytes / 1000000).toFixed(1) + 'MB'
 }
@@ -923,14 +940,25 @@ export default function ProDocsPage() {
     })
   }
 
-  // 新しい流れ（URL に ?beta=1 が付いているときだけ）。generateDraft と同じ約束で動く：
+  // 新しい流れで使う、呼び出し直前のログインの鍵（有効期限切れを避けるため、毎回セッションを取り直す）
+  const getServerToken = () => supabase.auth.getSession().then(({ data }) => {
+    const session = data ? data.session : null
+    const token = session ? session.access_token : ''
+    if (!token) {
+      const e = new Error('ログインの有効期限が切れました。再度ログインしてください')
+      e.needLogin = true
+      throw e
+    }
+    return token
+  })
+
+  // 新しい流れ：runId の生成の進み具合（/api/pro-docs-status）を聞き、画面の state に写す。
   // Promise を返す／g1 が終わったら onFirstGroupDone を呼ぶ／g1 が失敗したら Error で失敗を返す／全部終わったら完了する。
-  // 受付（/api/pro-docs-start）に頼むとサーバーが最後まで作るので、画面は進み具合（/api/pro-docs-status）を聞いて同じ state に写す。
-  // opts.fresh が true（入力画面からの新しい生成）のときは下書きを空から始める
-  const generateDraftServer = (onFirstGroupDone, opts) => {
-    const fresh = !!(opts && opts.fresh === true)
-    const currentRunId = runId || crypto.randomUUID()
-    if (currentRunId !== runId) setRunId(currentRunId)
+  // opts.start があれば、先に受付に頼む（生成・作り直し）。開き直しでは opts.start を渡さないので、受付は1回も呼ばない。
+  // opts.clearDraft が true なら下書きを空から始める。opts.referenceSent が true なら、完了したときに参考重説のお知らせを出す。
+  // opts.onFirstStatus があれば、最初の返事で1回だけ呼び、その戻り値で参考重説のお知らせを出すかを決め直す（開き直し用）
+  const followServerRun = (currentRunId, onFirstGroupDone, opts) => {
+    const options = opts || {}
 
     // 前の生成の聞き方は止める（最後に始めた生成だけが画面を変える）
     if (serverPollRef.current) serverPollRef.current.stop()
@@ -943,27 +971,10 @@ export default function ProDocsPage() {
     setFailedGroups([])
     setRetryingGroup('')
     setDoneBannerClosed(false)
-    if (fresh) setDraft(null)
+    if (options.clearDraft === true) setDraft(null)
     setServerGenerating(true)
 
-    const encoded = encodeDocListForServer(pdfs)
-    // 参考重説はマンションのときだけ送る。送らないときは今の流れの g1 と同じ中身（group を除く）にする
-    const referenceEncoded = propertyType === 'マンション' && refPdfs.length > 0 ? encodeDocListForServer(refPdfs) : []
-    const startBody = referenceEncoded.length > 0
-      ? { address, propertyType, ageYears, pdfs: [], files: encoded, runId: currentRunId, referenceFiles: referenceEncoded, referenceMode: referenceMode }
-      : { address, propertyType, ageYears, pdfs: [], files: encoded, runId: currentRunId }
-
-    // 有効期限切れを避けるため、呼び出し直前に毎回セッションを取り直す
-    const getToken = () => supabase.auth.getSession().then(({ data }) => {
-      const session = data ? data.session : null
-      const token = session ? session.access_token : ''
-      if (!token) {
-        const e = new Error('ログインの有効期限が切れました。再度ログインしてください')
-        e.needLogin = true
-        throw e
-      }
-      return token
-    })
+    let referenceSent = options.referenceSent === true
 
     return new Promise((resolve, reject) => {
       let settled = false
@@ -971,6 +982,7 @@ export default function ProDocsPage() {
       let inFlight = false
       let timer = null
       let firstDone = false
+      let firstStatusSeen = false
       let lastKey = ''
       let lastGroupsDone = []
       let lastFailed = []
@@ -1024,7 +1036,7 @@ export default function ProDocsPage() {
         const rest = GROUPS.map(g => g.id).filter(id => groupsDone.indexOf(id) === -1 && failed.indexOf(id) === -1)
         setFailedGroups(failed.concat(rest))
         setProgressDone(GROUPS.length)
-        if (referenceEncoded.length > 0) setReferenceNoticeOpen(true)
+        if (referenceSent) setReferenceNoticeOpen(true)
         finish(null)
       }
       // 続けられなくなったとき：g1 の前なら全体の失敗、g1 の後なら残りを失敗にして完了
@@ -1041,6 +1053,11 @@ export default function ProDocsPage() {
       }
 
       const applyStatus = (data) => {
+        // 最初の返事で1回だけ、開き直し用の処理（住所などを戻す）を呼ぶ
+        if (!firstStatusSeen) {
+          firstStatusSeen = true
+          if (options.onFirstStatus) referenceSent = options.onFirstStatus(data) === true
+        }
         const groupsDone = Array.isArray(data.groups_done) ? data.groups_done : []
         const failed = Array.isArray(data.failed_groups) ? data.failed_groups : []
         const g1Done = groupsDone.indexOf(GROUPS[0].id) !== -1
@@ -1060,7 +1077,7 @@ export default function ProDocsPage() {
           if (onFirstGroupDone) onFirstGroupDone()
         }
         if (data.status === 'done') {
-          if (referenceEncoded.length > 0) setReferenceNoticeOpen(true)
+          if (referenceSent) setReferenceNoticeOpen(true)
           finish(null)
           return
         }
@@ -1089,22 +1106,30 @@ export default function ProDocsPage() {
           return
         }
         inFlight = true
-        getToken()
-          .then(token => fetch('/api/pro-docs-status?runId=' + encodeURIComponent(currentRunId), {
-            method: 'GET',
-            headers: { Authorization: 'Bearer ' + token },
-            cache: 'no-store',
-          }))
-          .then(r => r.json().catch(() => ({})).then(data => ({ r: r, data: data })))
-          .then(({ r, data }) => {
+        getServerToken()
+          .then(token => {
+            // 鍵を取っている間に止められた（後の生成に替わった・画面を離れた）ときは、もう聞かない
+            if (settled) return null
+            return fetch('/api/pro-docs-status?runId=' + encodeURIComponent(currentRunId), {
+              method: 'GET',
+              headers: { Authorization: 'Bearer ' + token },
+              cache: 'no-store',
+            }).then(r => r.json().catch(() => ({})).then(data => ({ r: r, data: data })))
+          })
+          .then(res => {
             inFlight = false
-            if (settled) return
+            if (settled || !res) return
+            const r = res.r
+            const data = res.data
             if (r.status === 401) {
               stopWith(describeApiError(data))
               return
             }
             if (r.status === 404) {
-              stopWith(new Error('ドラフト生成に失敗しました'))
+              // 見つからない（他人の runId を含む）。開き直しでは notFound を見て「前回の下書きが見つかりませんでした」を出す
+              const e = new Error('ドラフト生成に失敗しました')
+              e.notFound = true
+              stopWith(e)
               return
             }
             // 一時的な失敗（500 など）は、次の回で聞き直す
@@ -1125,20 +1150,22 @@ export default function ProDocsPage() {
           })
       }
 
-      getToken()
-        .then(token => fetch('/api/pro-docs-start', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + token,
-          },
-          body: JSON.stringify(startBody),
-        }))
+      if (!options.start) {
+        // 開き直し：受付は呼ばずに、すぐ進み具合を聞く
+        started = true
+        pollOnce()
+        return
+      }
+
+      getServerToken()
+        .then(token => options.start(token))
         .then(r => r.json().catch(() => ({})).then(data => {
           if (settled) return
           // 202 は受付済み。409 already_running は同じ runId がまだ動いているので、エラーにせずその進み具合を聞く
           if (r.status === 202 || (r.status === 409 && data && data.code === 'already_running')) {
             started = true
+            // 再読み込みしても開き直せるように、URL に run を入れる（ほかの query はそのまま）
+            replaceRunInUrl(currentRunId)
             schedule()
             return
           }
@@ -1148,6 +1175,36 @@ export default function ProDocsPage() {
           if (settled) return
           finish(err instanceof Error ? err : new Error('ドラフト生成に失敗しました'))
         })
+    })
+  }
+
+  // 新しい流れ（?beta=0 が付いていないとき）。generateDraft と同じ約束で動く：
+  // Promise を返す／g1 が終わったら onFirstGroupDone を呼ぶ／g1 が失敗したら Error で失敗を返す／全部終わったら完了する。
+  // 受付（/api/pro-docs-start）に頼むとサーバーが最後まで作るので、画面は followServerRun で進み具合を聞いて同じ state に写す。
+  // opts.fresh が true（入力画面からの新しい生成）のときは下書きを空から始める
+  const generateDraftServer = (onFirstGroupDone, opts) => {
+    const fresh = !!(opts && opts.fresh === true)
+    const currentRunId = runId || crypto.randomUUID()
+    if (currentRunId !== runId) setRunId(currentRunId)
+
+    const encoded = encodeDocListForServer(pdfs)
+    // 参考重説はマンションのときだけ送る。送らないときは今の流れの g1 と同じ中身（group を除く）にする
+    const referenceEncoded = propertyType === 'マンション' && refPdfs.length > 0 ? encodeDocListForServer(refPdfs) : []
+    const startBody = referenceEncoded.length > 0
+      ? { address, propertyType, ageYears, pdfs: [], files: encoded, runId: currentRunId, referenceFiles: referenceEncoded, referenceMode: referenceMode }
+      : { address, propertyType, ageYears, pdfs: [], files: encoded, runId: currentRunId }
+
+    return followServerRun(currentRunId, onFirstGroupDone, {
+      clearDraft: fresh,
+      referenceSent: referenceEncoded.length > 0,
+      start: (token) => fetch('/api/pro-docs-start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + token,
+        },
+        body: JSON.stringify(startBody),
+      }),
     })
   }
 
@@ -1161,6 +1218,56 @@ export default function ProDocsPage() {
       serverMountedRef.current = false
       if (serverPollRef.current) serverPollRef.current.stop()
     }
+  }, [])
+
+  // 開き直し：最初の返事の request から、住所・物件種別・築年数・参考重説の区分・書類の一覧を戻す。
+  // 書類はページごとにばらした形 { name, path, mediaType } のまま戻す（作り直しで受付に送る中身が前の生成と同じになる）。
+  // bytes は、合計サイズの計算が NaN にならないように 0 を入れる（受付には送らない）。
+  // 戻り値：まだ完了していない生成で、参考重説を送っていたか（完了したときに参考重説のお知らせを出すか）
+  const restoreFromStatus = (data) => {
+    const req = data && data.request && typeof data.request === 'object' ? data.request : {}
+    const toEntries = (list) => (Array.isArray(list) ? list : [])
+      .filter(f => f && typeof f === 'object')
+      .map(f => ({ name: f.name, path: f.path, mediaType: f.mediaType, bytes: 0 }))
+    const files = toEntries(req.files)
+    const refs = toEntries(req.referenceFiles)
+    setAddress(typeof req.address === 'string' ? req.address : '')
+    setPropertyType(typeof req.propertyType === 'string' ? req.propertyType : '')
+    setAgeYears(typeof req.ageYears === 'string' || typeof req.ageYears === 'number' ? req.ageYears : '')
+    setPdfs(files)
+    setRefPdfs(refs)
+    // 参考重説がないときは、区分は初期値のまま
+    if (refs.length > 0 && (req.referenceMode === 'same_room' || req.referenceMode === 'other_room')) setReferenceMode(req.referenceMode)
+    return refs.length > 0 && data.status !== 'done' && data.status !== 'failed'
+  }
+
+  // 新しい流れ：URL に run があれば、画面を開いたときに1回だけその生成を開き直す（?beta=0 のときは run を無視する）。
+  // 受付（/api/pro-docs-start）は呼ばず、進み具合を聞くところから続ける
+  useEffect(() => {
+    if (!isBeta) return
+    const savedRunId = new URLSearchParams(window.location.search).get('run') || ''
+    if (!savedRunId) return
+    // analyzing の画面を出しても自動で生成を始めないように、先に apiCalledRef を立てる
+    apiCalledRef.current = true
+    setRunId(savedRunId)
+    setLogIndex(logs.length - 1)
+    setScreen('analyzing')
+    followServerRun(savedRunId, () => { setScreen('draft') }, { onFirstStatus: restoreFromStatus })
+      .catch(err => {
+        if (err && err.notFound) {
+          // 見つからない（他人の runId・消えた生成）ときは、URL から run を外して入力画面にする
+          replaceRunInUrl('')
+          setRunId('')
+          setApiError('前回の下書きが見つかりませんでした')
+          setApiNeedLogin(false)
+        } else {
+          setApiError((err && err.message) || 'ドラフト生成に失敗しました')
+          setApiNeedLogin(err && err.needLogin === true)
+        }
+        apiCalledRef.current = false
+        setScreen('input')
+      })
+    // 画面を開いたときに1回だけ動かす（isBeta と URL は途中で変わらない）
   }, [])
 
   useEffect(() => {
