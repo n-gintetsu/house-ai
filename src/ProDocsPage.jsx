@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { ChevronUp, ChevronDown, ArrowLeft, X, FileSpreadsheet, Download } from 'lucide-react'
+import { ChevronUp, ChevronDown, ChevronRight, ArrowLeft, X, FileSpreadsheet, Download } from 'lucide-react'
 import { GROUPS } from '../lib/juusetsu-schema.js'
 import { supabase } from './supabaseClient'
 
@@ -580,6 +580,24 @@ function fromSavedDocList(list) {
   return out
 }
 
+// 新しい流れ：最近の生成の日時（日本時間、例：12/17 17:17）。読めなければ空
+function formatJstShort(iso) {
+  const t = Date.parse(iso)
+  if (!Number.isFinite(t)) return ''
+  const d = new Date(t + 9 * 60 * 60 * 1000)
+  const pad = (n) => (n < 10 ? '0' + n : String(n))
+  return (d.getUTCMonth() + 1) + '/' + d.getUTCDate() + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes())
+}
+
+// 新しい流れ：最近の生成の状態の表示（完了／作成中 n/7／失敗／一部失敗＝失敗したグループがある完了）
+function recentStatusLabel(run) {
+  if (run.status === 'done') {
+    return run.failedCount > 0 ? { label: '一部失敗', color: '#F59E0B' } : { label: '完了', color: '#10B981' }
+  }
+  if (run.status === 'failed') return { label: '失敗', color: '#EF4444' }
+  return { label: '作成中 ' + run.groupsDone + '/' + run.groupsTotal, color: '#D4AF37' }
+}
+
 function formatMb(bytes) {
   return (bytes / 1000000).toFixed(1) + 'MB'
 }
@@ -637,6 +655,9 @@ export default function ProDocsPage() {
   // 新しい流れ：手入力などを保存してよい run（変わったら保存の useEffect を動かす）と、保存に失敗したか
   const [editsSaveRun, setEditsSaveRun] = useState('')
   const [editsSaveError, setEditsSaveError] = useState(false)
+  // 新しい流れ：入力画面の「最近の生成」（null は読み込む前）と、読み込めなかったか
+  const [recentRuns, setRecentRuns] = useState(null)
+  const [recentError, setRecentError] = useState(false)
   const [templateFile, setTemplateFile] = useState(null)
   const [exportLoading, setExportLoading] = useState(false)
   const [exportError, setExportError] = useState('')
@@ -1443,12 +1464,9 @@ export default function ProDocsPage() {
       })
   }
 
-  // 新しい流れ：URL に run があれば、画面を開いたときに1回だけその生成を開き直す（?beta=0 のときは run を無視する）。
+  // 新しい流れ：保存してある生成を開き直す（URL の run・最近の生成の一覧から）。
   // 受付（/api/pro-docs-start）は呼ばず、進み具合を聞くところから続ける
-  useEffect(() => {
-    if (!isBeta) return
-    const savedRunId = new URLSearchParams(window.location.search).get('run') || ''
-    if (!savedRunId) return
+  const openSavedRun = (savedRunId) => {
     // analyzing の画面を出しても自動で生成を始めないように、先に apiCalledRef を立てる
     apiCalledRef.current = true
     setRunId(savedRunId)
@@ -1475,8 +1493,76 @@ export default function ProDocsPage() {
         apiCalledRef.current = false
         setScreen('input')
       })
+  }
+
+  // 新しい流れ：URL に run があれば、画面を開いたときに1回だけその生成を開き直す（?beta=0 のときは run を無視する）
+  useEffect(() => {
+    if (!isBeta) return
+    const savedRunId = new URLSearchParams(window.location.search).get('run') || ''
+    if (!savedRunId) return
+    openSavedRun(savedRunId)
     // 画面を開いたときに1回だけ動かす（isBeta と URL は途中で変わらない）
   }, [])
+
+  // 新しい流れ：最近の生成の一覧の行を押したとき。URL に run を入れて、URL から開くときと同じ処理で開き直す（受付は呼ばない）
+  const openRecentRun = (id) => {
+    if (!isBeta || !id) return
+    // 今この画面で開いている生成で下書きがあるなら、そのまま下書き画面に戻る
+    // （読み直すと、まだ保存し終わっていない新しい手入力を、前に保存した内容で置き換えてしまうため）
+    if (id === runId && draft) {
+      replaceRunInUrl(id)
+      setScreen('draft')
+      return
+    }
+    // 待っている保存はすぐ済ませ、開き直す生成の juusetsu_edits を読み終わるまでは、どの run にも保存しない
+    flushEditsSave()
+    editsSaveRunRef.current = ''
+    setEditsSaveRun('')
+    replaceRunInUrl(id)
+    // 前に開いていた生成の手入力などを持ち越さない（新しい生成のボタンと同じく、取引態様・建物の種類は残す）
+    setManualEdits({})
+    setTouchedFields({})
+    setAttachmentEdits(null)
+    setCoverExplainDate('')
+    setCoverBuyerName('')
+    setCoverSellerAddress(null)
+    setCoverSellerName(null)
+    setDraft(null)
+    setChatMessages([])
+    setExportResult(null)
+    setApiError('')
+    setApiNeedLogin(false)
+    setRegenError('')
+    setRegenNeedLogin(false)
+    openSavedRun(id)
+  }
+
+  // 新しい流れ：入力画面を出すたびに、最近の生成の一覧を読む（ログインしているときだけ）。読めなくても入力画面の操作は止めない
+  const currentUserId = user ? user.id : ''
+  useEffect(() => {
+    if (!isBeta) return
+    if (screen !== 'input' || !currentUserId) return
+    let alive = true
+    getServerToken()
+      .then(token => fetch('/api/pro-docs-list', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + token },
+        cache: 'no-store',
+      }))
+      .then(r => r.json().catch(() => ({})).then(data => {
+        if (!r.ok || !data || !Array.isArray(data.runs)) throw new Error('list_failed')
+        return data.runs
+      }))
+      .then(runs => {
+        if (!alive) return
+        setRecentRuns(runs)
+        setRecentError(false)
+      })
+      .catch(() => {
+        if (alive) setRecentError(true)
+      })
+    return () => { alive = false }
+  }, [screen, currentUserId])
 
   // 新しい流れ：手入力などが変わったら、変更が止まってから2秒後に保存する（保存してよい run のときだけ）
   useEffect(() => {
@@ -2792,6 +2878,36 @@ export default function ProDocsPage() {
           >
             {fileProcessing ? '書類を読み込み中です…' : 'AI重説ドラフト生成を開始する'}
           </button>
+
+          {isBeta && (recentError || (recentRuns && recentRuns.length > 0)) ? (
+            <div style={{ marginTop: '32px', textAlign: 'left' }}>
+              <div style={{ fontSize: '12px', color: '#64748B', marginBottom: '8px' }}>最近の生成</div>
+              {recentError ? (
+                <div style={{ fontSize: '11px', color: '#EF4444' }}>最近の生成を読み込めませんでした</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {recentRuns.map(run => {
+                    const label = recentStatusLabel(run)
+                    return (
+                      <button
+                        key={run.runId}
+                        type="button"
+                        onClick={() => openRecentRun(run.runId)}
+                        style={{ display: 'flex', alignItems: 'center', gap: '12px', width: '100%', boxSizing: 'border-box', textAlign: 'left', background: '#111827', border: '1px solid #1E293B', borderRadius: '8px', padding: '10px 12px', cursor: 'pointer', color: '#E2E8F0', fontFamily: 'inherit' }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: '13px', fontWeight: '400', color: '#E2E8F0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{run.address || '（住所なし）'}</div>
+                          <div style={{ fontSize: '11px', color: '#64748B', marginTop: '2px' }}>{run.propertyType ? run.propertyType + ' ・ ' : ''}{formatJstShort(run.created_at)}</div>
+                        </div>
+                        <span style={{ fontSize: '11px', color: label.color, border: '1px solid ' + label.color, borderRadius: '4px', padding: '2px 6px', whiteSpace: 'nowrap', flexShrink: 0 }}>{label.label}</span>
+                        <ChevronRight size={16} color="#64748B" style={{ flexShrink: 0 }} />
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          ) : null}
         </div>
       </div>
     )
