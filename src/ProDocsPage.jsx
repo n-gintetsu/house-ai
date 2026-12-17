@@ -566,8 +566,8 @@ export default function ProDocsPage() {
   const [uploadId, setUploadId] = useState(() => crypto.randomUUID())
   const [apiNeedLogin, setApiNeedLogin] = useState(false)
   const [regenNeedLogin, setRegenNeedLogin] = useState(false)
-  // URL に ?beta=1 が付いているときだけ新しい流れ（サーバーで最後まで作る）を使う。画面を開いたときに1回だけ決め、途中で変えない
-  const [isBeta] = useState(() => new URLSearchParams(window.location.search).get('beta') === '1')
+  // 新しい流れ（サーバーで最後まで作る）を使う。URL に ?beta=0 が付いているときだけ今の流れ（generateDraft）を使う。画面を開いたときに1回だけ決め、途中で変えない
+  const [isBeta] = useState(() => new URLSearchParams(window.location.search).get('beta') !== '0')
   // 新しい流れで生成中か（生成中は書類を外せない）。今の流れでは常に false
   const [serverGenerating, setServerGenerating] = useState(false)
   const [templateFile, setTemplateFile] = useState(null)
