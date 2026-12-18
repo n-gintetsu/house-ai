@@ -533,6 +533,34 @@ function replaceRunInUrl(runIdValue) {
   }
 }
 
+// 新しい流れ：下書き画面のために足した履歴かどうかの印（history.state に入れる）
+const DRAFT_HISTORY_KEY = 'prodocsDraft'
+
+function isDraftHistoryEntry(state) {
+  return !!(state && typeof state === 'object' && state[DRAFT_HISTORY_KEY] === true)
+}
+
+// 新しい流れ：下書き画面に移るときに、今と同じ URL で履歴を1つ足す（ブラウザの「戻る」で入力画面に戻れるように）
+function pushDraftHistoryEntry() {
+  try {
+    const base = window.history.state && typeof window.history.state === 'object' ? window.history.state : {}
+    window.history.pushState(Object.assign({}, base, { [DRAFT_HISTORY_KEY]: true }), '', window.location.pathname + window.location.search + window.location.hash)
+  } catch {
+    // 履歴に足せなくても下書き画面はそのまま使える
+  }
+}
+
+// 新しい流れ：今の履歴から下書きの印を外す（読み込み直したページで、前のページの履歴と混ざらないように）
+function clearDraftHistoryMark() {
+  try {
+    const next = Object.assign({}, window.history.state)
+    delete next[DRAFT_HISTORY_KEY]
+    window.history.replaceState(next, '', window.location.pathname + window.location.search + window.location.hash)
+  } catch {
+    // 印を外せなくても続ける
+  }
+}
+
 // 新しい流れ：宅建士の手入力などを保存する表（juusetsu_edits）。edits の形が変わったら EDITS_VERSION を上げる
 const EDITS_TABLE = 'juusetsu_edits'
 const EDITS_VERSION = 1
@@ -658,6 +686,10 @@ export default function ProDocsPage() {
   // 新しい流れ：入力画面の「最近の生成」（null は読み込む前）と、読み込めなかったか
   const [recentRuns, setRecentRuns] = useState(null)
   const [recentError, setRecentError] = useState(false)
+  // 新しい流れ：ブラウザの「戻る」用。今の画面と run、こちらから history.back() を呼んで popstate を待っているか
+  const historyScreenRef = useRef(screen)
+  const historyRunIdRef = useRef(runId)
+  const historyBackPendingRef = useRef(false)
   const [templateFile, setTemplateFile] = useState(null)
   const [exportLoading, setExportLoading] = useState(false)
   const [exportError, setExportError] = useState('')
@@ -1563,6 +1595,51 @@ export default function ProDocsPage() {
       })
     return () => { alive = false }
   }, [screen, currentUserId])
+
+  // 新しい流れ：ブラウザの「戻る」（popstate）で下書き画面から離れるときは、「入力画面に戻る」ボタンと同じ処理で入力画面に戻す。
+  // 入力画面での「戻る」はブラウザの動きに任せる（何もしない）
+  useEffect(() => {
+    if (!isBeta) return
+    // 読み込み直したページでは、前のページで足した履歴の印を外す（前のページの履歴と混ざらないように）
+    if (isDraftHistoryEntry(window.history.state)) clearDraftHistoryMark()
+    const onPopState = () => {
+      if (historyBackPendingRef.current) {
+        // ボタンなどで入力画面に戻ったあと、こちらから呼んだ history.back() の分
+        historyBackPendingRef.current = false
+        if (historyRunIdRef.current) replaceRunInUrl(historyRunIdRef.current)
+        if (historyScreenRef.current === 'draft' && !isDraftHistoryEntry(window.history.state)) pushDraftHistoryEntry()
+        return
+      }
+      if (historyScreenRef.current !== 'draft' || isDraftHistoryEntry(window.history.state)) return
+      // URL は「入力画面に戻る」ボタンを押したときと同じく、今の run を入れたままにする
+      if (historyRunIdRef.current) replaceRunInUrl(historyRunIdRef.current)
+      setScreen('input')
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => { window.removeEventListener('popstate', onPopState) }
+  }, [])
+
+  // 新しい流れ：下書き画面に移るときに履歴を1つ足す（すでに足した履歴の上にいるときは足さない＝何度開き直しても「戻る」1回で入力画面）。
+  // ブラウザの「戻る」以外（「入力画面に戻る」ボタンなど）で入力画面に戻ったときは、足した履歴を戻しておく
+  useEffect(() => {
+    if (!isBeta) return
+    const prevScreen = historyScreenRef.current
+    historyScreenRef.current = screen
+    if (screen === 'draft') {
+      // こちらから history.back() を呼んで待っている間は、popstate のほうで足す
+      if (historyBackPendingRef.current) return
+      if (!isDraftHistoryEntry(window.history.state)) pushDraftHistoryEntry()
+      return
+    }
+    if (screen === 'input' && prevScreen === 'draft' && !historyBackPendingRef.current && isDraftHistoryEntry(window.history.state)) {
+      historyBackPendingRef.current = true
+      window.history.back()
+    }
+  }, [screen])
+
+  useEffect(() => {
+    historyRunIdRef.current = runId
+  }, [runId])
 
   // 新しい流れ：手入力などが変わったら、変更が止まってから2秒後に保存する（保存してよい run のときだけ）
   useEffect(() => {
@@ -2988,15 +3065,15 @@ export default function ProDocsPage() {
             </div>
           </div>
         ) : null}
-        <button
-          onClick={() => setScreen('input')}
-          style={{ position: 'fixed', top: '16px', right: '16px', zIndex: 100, background: 'transparent', border: '1px solid #1E293B', color: '#E2E8F0', fontSize: '18px', cursor: 'pointer', borderRadius: '6px', padding: '4px 10px', lineHeight: '1', fontWeight: '400' }}
-        >
-          <ArrowLeft size={18} color="#E2E8F0" />
-        </button>
-
         <div style={{ width: '30%', minWidth: '260px', background: '#0D1117', borderRight: '1px solid #1E293B', display: 'flex', flexDirection: 'column', overflowY: 'auto' }}>
           <div style={{ padding: '16px', borderBottom: '1px solid #1E293B' }}>
+            <button
+              onClick={() => setScreen('input')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', minHeight: '40px', marginBottom: '12px', background: 'transparent', border: '1px solid #1E293B', color: '#E2E8F0', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', padding: '8px 12px', lineHeight: '1', fontWeight: '400', fontFamily: 'inherit', whiteSpace: 'nowrap' }}
+            >
+              <ArrowLeft size={16} color="#E2E8F0" />
+              入力画面に戻る
+            </button>
             <div style={{ fontSize: '12px', color: '#D4AF37' }}>AI重説ドラフト</div>
             <div style={{ fontSize: '11px', color: '#64748B', marginTop: '4px' }}>{address}</div>
             {isBeta && editsSaveError ? (
