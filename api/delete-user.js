@@ -47,16 +47,31 @@ export default async function handler(req, res) {
 
     // 復活
     if (action === 'restore') {
-      await supabaseAdmin.from('profiles').update({ deleted_at: null, account_status: 'active' }).eq('id', userId);
+      const { data, error } = await supabaseAdmin.from('profiles').update({ deleted_at: null, account_status: 'active' }).eq('id', userId).select('id');
+      if (error) {
+        return res.status(500).json({ error: 'restore_failed' });
+      }
+      if (!Array.isArray(data) || data.length !== 1) {
+        return res.status(404).json({ error: 'not_found' });
+      }
       return res.json({ success: true });
     }
 
     // 論理削除（30日猶予）
     if (action === 'soft') {
-      await supabaseAdmin.from('profiles').update({
+      if (userId === userData.user.id) {
+        return res.status(400).json({ error: 'cannot_delete_self' });
+      }
+      const { data, error } = await supabaseAdmin.from('profiles').update({
         deleted_at: new Date().toISOString(),
         account_status: 'suspended'
-      }).eq('id', userId);
+      }).eq('id', userId).select('id');
+      if (error) {
+        return res.status(500).json({ error: 'soft_delete_failed' });
+      }
+      if (!Array.isArray(data) || data.length !== 1) {
+        return res.status(404).json({ error: 'not_found' });
+      }
       return res.json({ success: true });
     }
 

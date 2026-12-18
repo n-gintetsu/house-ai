@@ -680,7 +680,19 @@ function MembersPanel() {
       headers: { 'content-type': 'application/json', 'Authorization': 'Bearer ' + token },
       body: JSON.stringify({ userId: member.id, action: 'soft' }),
     })
-    if (!res.ok) { alert('削除に失敗しました'); setDeleteModal(null); return }
+    const result = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const code = (result && result.error) || ''
+      let message = '処理に失敗しました。変更されていない可能性があります。画面を再読み込みしてご確認ください。'
+      if (code === 'cannot_delete_self') {
+        message = '自分自身のアカウントは削除予約できません。'
+      } else if (code === 'not_found') {
+        message = '対象の会員が見つかりませんでした。画面を再読み込みしてご確認ください。'
+      }
+      window.alert(message)
+      setDeleteModal(null)
+      return
+    }
     setMembers(list => list.map(m => m.id === member.id ? { ...m, deleted_at: new Date().toISOString(), account_status: 'suspended' } : m))
     setDeleteModal(null)
     setSelectedMember(null)
@@ -688,6 +700,8 @@ function MembersPanel() {
 
   async function executeHardDelete() {
     const { member } = deleteModal
+    const confirmed = window.confirm('「' + (member.email || 'この会員') + '」を完全に削除します。\n取り消しはできません。本当に実行しますか？')
+    if (!confirmed) { return }
     setDeleteModal(prev => ({ ...prev, checking: true }))
     const { data: sess } = await supabase.auth.getSession()
     const token = (sess && sess.session && sess.session.access_token) || ''
@@ -730,7 +744,19 @@ function MembersPanel() {
       headers: { 'content-type': 'application/json', 'Authorization': 'Bearer ' + token },
       body: JSON.stringify({ userId: member.id, action: 'restore' }),
     })
-    if (!res.ok) { alert('復活に失敗しました'); return }
+    const result = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const code = (result && result.error) || ''
+      let message = '処理に失敗しました。変更されていない可能性があります。画面を再読み込みしてご確認ください。'
+      if (code === 'cannot_delete_self') {
+        message = '自分自身のアカウントは削除予約できません。'
+      } else if (code === 'not_found') {
+        message = '対象の会員が見つかりませんでした。画面を再読み込みしてご確認ください。'
+      }
+      window.alert(message)
+      setDeleteModal(null)
+      return
+    }
     setMembers(list => list.map(m => m.id === member.id ? { ...m, deleted_at: null, account_status: 'active' } : m))
     setSelectedMember(prev => prev?.id === member.id ? { ...prev, deleted_at: null, account_status: 'active' } : prev)
   }
