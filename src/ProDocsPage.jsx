@@ -159,6 +159,94 @@ function isHeic(file) {
   )
 }
 
+// 中身の先頭12バイトで HEIC / HEIF かを見分ける（4〜7バイト目が「ftyp」、8〜11バイト目が次のどれか）。
+// 名前が .jpg でも中身が HEIC の写真を拾うため。読めなければ HEIC ではないものとして扱う
+const HEIC_BRANDS = ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1']
+function hasHeicSignature(file) {
+  return Promise.resolve()
+    .then(() => file.slice(0, 12).arrayBuffer())
+    .then(buffer => {
+      const bytes = new Uint8Array(buffer)
+      if (bytes.length < 12) return false
+      const ascii = (from, to) => String.fromCharCode.apply(null, Array.from(bytes.slice(from, to)))
+      return ascii(4, 8) === 'ftyp' && HEIC_BRANDS.indexOf(ascii(8, 12)) !== -1
+    })
+    .catch(() => false)
+}
+
+// 形式（type）・拡張子で HEIC と分かればそれで決め、分からなければ中身の先頭で見分ける
+function detectHeic(file) {
+  if (isHeic(file)) return Promise.resolve(true)
+  return hasHeicSignature(file)
+}
+
+const HEIC_JPEG_QUALITY = 0.92
+// ブラウザ自身で開くときの長い辺の上限（iPhone の Safari は大きすぎる canvas を描けないため）。
+// このあと processImage / processReferenceImage が今までどおり縮小する
+const HEIC_NATIVE_MAX_EDGE = 4096
+
+// ブラウザ自身で HEIC を開けるとき（Safari）は、そのまま JPEG の Blob にする。開けなければ失敗を返す
+function convertHeicNatively(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const img = new Image()
+    img.onload = () => {
+      URL.revokeObjectURL(url)
+      let width = img.naturalWidth || img.width
+      let height = img.naturalHeight || img.height
+      if (!width || !height) {
+        reject(new Error('heic_native_failed'))
+        return
+      }
+      const longEdge = width > height ? width : height
+      if (longEdge > HEIC_NATIVE_MAX_EDGE) {
+        const scale = HEIC_NATIVE_MAX_EDGE / longEdge
+        width = Math.round(width * scale)
+        height = Math.round(height * scale)
+      }
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fillRect(0, 0, width, height)
+      ctx.drawImage(img, 0, 0, width, height)
+      canvas.toBlob(blob => {
+        if (blob) resolve(blob)
+        else reject(new Error('heic_native_failed'))
+      }, 'image/jpeg', HEIC_JPEG_QUALITY)
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new Error('heic_native_failed'))
+    }
+    img.src = url
+  })
+}
+
+// ブラウザ自身で開けないとき（Chrome など）は heic-to で JPEG にする。
+// heic-to は LGPL-3.0 のライブラリ。改変せずに npm のパッケージのまま使い、HEIC を変換するときだけ動的 import で読み込む。
+// （Workspace の画面がふつうの import で使っているため、別の chunk にはならず本体のバンドルに含まれる）
+function convertHeicWithLibrary(file) {
+  return import('heic-to').then(mod => mod.heicTo({ blob: file, type: 'image/jpeg', quality: HEIC_JPEG_QUALITY }))
+}
+
+// HEIC / HEIF の写真を JPEG の File に変える（名前は元のまま）。まずブラウザ自身で試し、だめなら heic-to。
+// 失敗したときは code が 'heic_convert' のエラーを返す（その1枚だけ外して名前を知らせるため）
+function convertHeicToJpegFile(file) {
+  return convertHeicNatively(file)
+    .catch(() => convertHeicWithLibrary(file))
+    .then(blob => {
+      if (!blob || !blob.size) throw new Error('heic_empty')
+      return new File([blob], file.name, { type: 'image/jpeg' })
+    })
+    .catch(() => {
+      const err = new Error('写真を変換できませんでした')
+      err.code = 'heic_convert'
+      throw err
+    })
+}
+
 // 画像は長辺2000pxまで縮小したうえでJPEGに変換する
 function processImage(file) {
   return readAsDataUrl(file).then(dataUrl => new Promise((resolve, reject) => {
@@ -286,12 +374,21 @@ function processLargePdf(file) {
     })
 }
 
-function processFile(file) {
+// HEIC / HEIF の写真は JPEG に変えてから、今までの写真の処理（processImage）に渡す。
+// onHeic は HEIC と分かったときに呼ぶ（画面に「写真を変換中...」を出すため）
+function processFile(file, onHeic) {
+  return detectHeic(file).then(heic => {
+    if (heic) {
+      if (typeof onHeic === 'function') onHeic()
+      return convertHeicToJpegFile(file).then(processImage)
+    }
+    return processFileByType(file)
+  })
+}
+
+function processFileByType(file) {
   const type = (file.type || '').toLowerCase()
   const name = (file.name || '').toLowerCase()
-  if (isHeic(file)) {
-    return Promise.reject(new Error('HEIC形式は対応していません。PNGまたはJPEGで保存し直してください'))
-  }
   if (type === 'application/pdf' || name.endsWith('.pdf')) {
     return file.size > PDF_CONVERT_THRESHOLD_BYTES ? processLargePdf(file) : processPdf(file)
   }
@@ -440,13 +537,20 @@ function processReferenceImage(file) {
   }))
 }
 
-// 参考重説の変換。形式の判定とエラーは processFile と同じ
-function processReferenceFile(file) {
+// 参考重説の変換。形式の判定とエラーは processFile と同じ（HEIC / HEIF は JPEG に変えてから processReferenceImage に渡す）
+function processReferenceFile(file, onHeic) {
+  return detectHeic(file).then(heic => {
+    if (heic) {
+      if (typeof onHeic === 'function') onHeic()
+      return convertHeicToJpegFile(file).then(processReferenceImage)
+    }
+    return processReferenceFileByType(file)
+  })
+}
+
+function processReferenceFileByType(file) {
   const type = (file.type || '').toLowerCase()
   const name = (file.name || '').toLowerCase()
-  if (isHeic(file)) {
-    return Promise.reject(new Error('HEIC形式は対応していません。PNGまたはJPEGで保存し直してください'))
-  }
   if (type === 'application/pdf' || name.endsWith('.pdf')) {
     return processReferencePdf(file)
   }
@@ -669,6 +773,8 @@ export default function ProDocsPage() {
   const [retryingGroup, setRetryingGroup] = useState('')
   const [doneBannerClosed, setDoneBannerClosed] = useState(false)
   const [fileProcessing, setFileProcessing] = useState(false)
+  // HEIC の写真を JPEG に変換している間だけ true（「写真を変換中...」の表示に使う）
+  const [fileConverting, setFileConverting] = useState(false)
   const [user, setUser] = useState(null)
   const [authChecking, setAuthChecking] = useState(true)
   const [runId, setRunId] = useState('')
@@ -1724,6 +1830,8 @@ export default function ProDocsPage() {
     const duplicateNames = []
     // アップロードに失敗して追加しなかった書類の名前
     const uploadFailedNames = []
+    // HEIC から JPEG に変換できず追加しなかった写真の名前
+    const heicFailedNames = []
     // アップロード先のユーザーID（ログイン中のセッションから取る）
     let userId = ''
     let chain = supabase.auth.getSession()
@@ -1768,8 +1876,9 @@ export default function ProDocsPage() {
           errorMessage = others.length > 0 || isReference ? '書類と参考重説は合わせて最大50件までです' : '書類は最大50件までです'
           return null
         }
-        return (isReference ? processReferenceFile : processFile)(file)
+        return (isReference ? processReferenceFile : processFile)(file, () => setFileConverting(true))
           .then(result => {
+            setFileConverting(false)
             // sourceFile はハッシュを後から計算するためだけに持つ（API には送らない）
             const processed = Object.assign({}, result, { sourceSize: file.size, sourceFile: file })
             if (newHash) processed.sourceHash = newHash
@@ -1792,6 +1901,11 @@ export default function ProDocsPage() {
               })
           })
           .catch(err => {
+            setFileConverting(false)
+            if (err && err.code === 'heic_convert') {
+              heicFailedNames.push(file.name)
+              return null
+            }
             errorMessage = (err && err.message) || '書類の読み込みに失敗しました'
             return null
           })
@@ -1808,8 +1922,12 @@ export default function ProDocsPage() {
       if (uploadFailedNames.length > 0) {
         messages.push('書類のアップロードに失敗しました：' + uploadFailedNames.join('、'))
       }
+      if (heicFailedNames.length > 0) {
+        messages.push('写真を変換できませんでした：' + heicFailedNames.join('、') + '（JPEG で保存し直して追加してください）')
+      }
       setList(accepted)
       setError(messages.join(' ／ '))
+      setFileConverting(false)
       setFileProcessing(false)
     })
   }
@@ -2775,11 +2893,11 @@ export default function ProDocsPage() {
 
           <div style={{ marginBottom: '24px' }}>
             <div style={{ fontSize: '12px', color: '#94A3B8', marginBottom: '4px' }}>書類アップロード（最大50ファイル）</div>
-            <div style={{ fontSize: '11px', color: '#475569', marginBottom: '8px' }}>登記簿・公図・測量図・ハザードマップ・都市計画情報など（PDF・画像に対応）</div>
+            <div style={{ fontSize: '11px', color: '#475569', marginBottom: '8px' }}>登記簿・公図・測量図・ハザードマップ・都市計画情報など（PDF・画像・iPhoneの写真（HEIC）に対応）</div>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,image/jpeg,image/png,image/webp"
+              accept=".pdf,image/jpeg,image/png,image/webp,.heic,.heif,image/heic,image/heif"
               multiple
               style={{ display: 'none' }}
               onChange={handleFileChange}
@@ -2787,7 +2905,7 @@ export default function ProDocsPage() {
             <input
               ref={addFileInputRef}
               type="file"
-              accept=".pdf,image/jpeg,image/png,image/webp"
+              accept=".pdf,image/jpeg,image/png,image/webp,.heic,.heif,image/heic,image/heif"
               multiple
               style={{ display: 'none' }}
               onChange={handleFileChange}
@@ -2797,7 +2915,7 @@ export default function ProDocsPage() {
                 onClick={() => fileInputRef.current ? fileInputRef.current.click() : null}
                 style={{ border: '2px dashed #1E293B', borderRadius: '12px', padding: '32px', textAlign: 'center', cursor: 'pointer' }}
               >
-                <div style={{ fontSize: '14px', color: '#475569' }}>{fileProcessing ? '処理中...' : 'PDF・画像をアップロード'}</div>
+                <div style={{ fontSize: '14px', color: '#475569' }}>{fileProcessing ? (fileConverting ? '写真を変換中...' : '処理中...') : 'PDF・画像をアップロード'}</div>
               </div>
             ) : (
               <div>
@@ -2823,7 +2941,7 @@ export default function ProDocsPage() {
                     disabled={fileProcessing}
                     style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '8px', width: '100%', borderRadius: '6px', cursor: fileProcessing ? 'not-allowed' : 'pointer', fontSize: '13px', marginTop: '8px', opacity: fileProcessing ? 0.5 : 1 }}
                   >
-                    {fileProcessing ? '処理中...' : `+ 書類を追加（${pdfs.length + refPdfs.length}/${MAX_FILE_COUNT}）`}
+                    {fileProcessing ? (fileConverting ? '写真を変換中...' : '処理中...') : `+ 書類を追加（${pdfs.length + refPdfs.length}/${MAX_FILE_COUNT}）`}
                   </button>
                 ) : null}
               </div>
@@ -2858,7 +2976,7 @@ export default function ProDocsPage() {
               <input
                 ref={refFileInputRef}
                 type="file"
-                accept=".pdf,image/jpeg,image/png,image/webp"
+                accept=".pdf,image/jpeg,image/png,image/webp,.heic,.heif,image/heic,image/heif"
                 multiple
                 style={{ display: 'none' }}
                 onChange={e => handleFileChange(e, 'reference')}
@@ -2885,7 +3003,7 @@ export default function ProDocsPage() {
                   disabled={fileProcessing}
                   style={{ background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '8px', width: '100%', borderRadius: '6px', cursor: fileProcessing ? 'not-allowed' : 'pointer', fontSize: '13px', marginTop: refPdfs.length > 0 ? '8px' : '0', opacity: fileProcessing ? 0.5 : 1 }}
                 >
-                  {fileProcessing ? '処理中...' : '+ 参考重説を追加'}
+                  {fileProcessing ? (fileConverting ? '写真を変換中...' : '処理中...') : '+ 参考重説を追加'}
                 </button>
               ) : null}
               {refFileError ? (
@@ -3187,7 +3305,7 @@ export default function ProDocsPage() {
               <input
                 ref={regenFileInputRef}
                 type="file"
-                accept=".pdf,image/jpeg,image/png,image/webp"
+                accept=".pdf,image/jpeg,image/png,image/webp,.heic,.heif,image/heic,image/heif"
                 multiple
                 style={{ display: 'none' }}
                 onChange={handleFileChange}
@@ -3262,7 +3380,7 @@ export default function ProDocsPage() {
                   disabled={totalFileCount >= MAX_FILE_COUNT || fileProcessing}
                   style={{ flex: 1, background: 'transparent', border: '1px dashed #475569', color: '#64748B', padding: '8px', borderRadius: '6px', cursor: totalFileCount >= MAX_FILE_COUNT || fileProcessing ? 'not-allowed' : 'pointer', fontSize: '13px', fontWeight: '400', opacity: totalFileCount >= MAX_FILE_COUNT || fileProcessing ? 0.5 : 1 }}
                 >
-                  {fileProcessing ? '処理中...' : '書類を追加'}
+                  {fileProcessing ? (fileConverting ? '写真を変換中...' : '処理中...') : '書類を追加'}
                 </button>
                 <button
                   onClick={handleRegenerate}
