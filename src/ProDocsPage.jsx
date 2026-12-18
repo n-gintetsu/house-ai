@@ -2983,6 +2983,9 @@ export default function ProDocsPage() {
                   })}
                 </div>
               )}
+              {recentError ? null : (
+                <div style={{ fontSize: '13px', fontWeight: '400', color: '#64748B', marginTop: '8px', lineHeight: '1.6' }}>下書きと書類は、最後に使った日から30日で自動的に消えます。Excel はダウンロードして保存してください。</div>
+              )}
             </div>
           ) : null}
         </div>
@@ -3547,6 +3550,10 @@ export default function ProDocsPage() {
                     {exportLoading ? '転記中...' : '転記してダウンロード'}
                   </button>
                 </div>
+
+                {isBeta ? (
+                  <div style={{ fontSize: '13px', fontWeight: '400', color: '#64748B', marginTop: '8px', lineHeight: '1.6' }}>下書きと書類は、最後に使った日から30日で自動的に消えます。Excel はダウンロードして保存してください。</div>
+                ) : null}
 
                 {exportResult ? (
                   <div style={{ marginTop: '10px' }}>
