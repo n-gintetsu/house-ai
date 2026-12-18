@@ -759,6 +759,7 @@ function MembersPanel() {
     }
     setMembers(list => list.map(m => m.id === member.id ? { ...m, deleted_at: null, account_status: 'active' } : m))
     setSelectedMember(prev => prev?.id === member.id ? { ...prev, deleted_at: null, account_status: 'active' } : prev)
+    setDeleteModal(null)
   }
 
   async function updateMemberStatus(userId, status, reason) {

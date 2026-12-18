@@ -605,10 +605,17 @@ function CreateModal({ onClose, onCreated }) {
   const [createdWsId, setCreatedWsId] = useState(null)
   const [partialFailures, setPartialFailures] = useState([])
   const [ownerFailed, setOwnerFailed] = useState(false)
+  const inFlightRef = useRef(false)
 
   const handleChange = (key, value) => setForm(prev => ({ ...prev, [key]: value }))
 
   const handleSubmit = async () => {
+    if (inFlightRef.current) return
+    inFlightRef.current = true
+    try { await doSubmit() } finally { inFlightRef.current = false }
+  }
+
+  const doSubmit = async () => {
     if (!form.title || !form.customer_name || !form.contract_type) { setError('案件名・お客様名・契約種別は必須です。'); return }
     // 物件に関する案件のときだけ物件種別を必須にする（物件所在地は任意）
     if (form.property_scope === 'property' && !form.property_type) { setError('物件種別を選択してください'); return }
@@ -680,14 +687,16 @@ function CreateModal({ onClose, onCreated }) {
       }
       if (custEmail) {
         try {
-          await callWorkspaceApi('/api/workspace/member-invite', {
+          const inviteRes = await callWorkspaceApi('/api/workspace/member-invite', {
             workspaceId: newId,
             email: custEmail,
             role: 'Customer',
             displayName: form.customer_name || '',
           })
+          if (!inviteRes.ok) throw new Error('invite_failed')
           // 招待メールであることをメールひな形側で判別するための印。名前などの本文用データは載せない。
-          await supabase.auth.signInWithOtp({ email: custEmail, options: { emailRedirectTo: 'https://house-ai.co.jp/workspace', shouldCreateUser: true, data: { invited: true } } })
+          const { error: otpErr } = await supabase.auth.signInWithOtp({ email: custEmail, options: { emailRedirectTo: 'https://house-ai.co.jp/workspace', shouldCreateUser: true, data: { invited: true } } })
+          if (otpErr) throw new Error('invite_mail_failed')
           finishCreate()
         } catch (_inviteErr) {
           setCreatedWsId(newId)
@@ -755,7 +764,7 @@ function CreateModal({ onClose, onCreated }) {
             {error ? <div style={{ marginTop: 12, fontSize: 12, color: '#F87171', fontWeight: 400 }}>{error}</div> : null}
             <div style={{ display: 'flex', gap: 10, marginTop: 24 }}>
               <button onClick={onClose} style={{ flex: 1, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)', color: '#94A3B8', borderRadius: 8, padding: '10px', fontSize: 14, fontWeight: 400, cursor: 'pointer' }}>キャンセル</button>
-              <button onClick={handleSubmit} style={{ flex: 1, background: submitting ? 'rgba(201,168,76,0.5)' : '#c9a84c', color: '#0A0F1E', border: 'none', borderRadius: 8, padding: '10px', fontSize: 14, fontWeight: 500, cursor: submitting ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+              <button onClick={handleSubmit} disabled={submitting} style={{ flex: 1, background: submitting ? 'rgba(201,168,76,0.5)' : '#c9a84c', color: '#0A0F1E', border: 'none', borderRadius: 8, padding: '10px', fontSize: 14, fontWeight: 500, cursor: submitting ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
                 {submitting ? <Loader size={14} /> : null}作成
               </button>
             </div>
@@ -956,6 +965,7 @@ function DashboardView({ id }) {
 
   const [celebration, setCelebration] = useState(null)
   const [showPropertyEdit, setShowPropertyEdit] = useState(false)
+  const [ownOrgCheck, setOwnOrgCheck] = useState({ wsId: null, orgId: null, ok: false })
   const [candidateList, setCandidateList] = useState([])
   const [showCandidates, setShowCandidates] = useState(false)
   const [candidateBusy, setCandidateBusy] = useState(false)
@@ -1816,6 +1826,19 @@ function DashboardView({ id }) {
     return { ok: true, orgId: ownProfile.org_id }
   }
 
+  // 物件情報の「編集」ボタンは、自分の組織の案件のときだけ出す（判定できないときは出さない）
+  const wsOrgIdForEdit = workspace ? (workspace.org_id || null) : null
+  useEffect(() => {
+    let cancelled = false
+    if (!wsOrgIdForEdit) return () => { cancelled = true }
+    resolveOwnOrgId().then(ownOrg => {
+      if (cancelled) return
+      setOwnOrgCheck({ wsId: id, orgId: wsOrgIdForEdit, ok: Boolean(ownOrg && ownOrg.ok && ownOrg.orgId === wsOrgIdForEdit) })
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [id, wsOrgIdForEdit, currentUserId])
+  const canEditProperty = ownOrgCheck.ok && ownOrgCheck.wsId === id && ownOrgCheck.orgId === wsOrgIdForEdit && Boolean(wsOrgIdForEdit)
+
   // --- 家カルテ昇格 ---
   // 照合は DB の RPC find_house_record_candidates（match_key による候補検索）で行う。
   // 候補が1件でも自動では合流せず、選択結果（choice）を受けてから書き込む。
@@ -2602,12 +2625,14 @@ House-AIは現在、無料でご利用いただけます。より多くの方に
                 <div style={{ fontSize: 10, color: '#c9a84c', fontWeight: 500, letterSpacing: 3, marginBottom: 4 }}>PROPERTY</div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
                   <div style={{ fontSize: 14, color: '#E2E8F0', fontWeight: 500 }}>物件情報</div>
-                  <button
-                    onClick={() => setShowPropertyEdit(true)}
-                    style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 400, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)', color: '#94A3B8', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontFamily: 'inherit' }}
-                  >
-                    <Pencil size={11} />編集
-                  </button>
+                  {canEditProperty ? (
+                    <button
+                      onClick={() => setShowPropertyEdit(true)}
+                      style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 400, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)', color: '#94A3B8', borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontFamily: 'inherit' }}
+                    >
+                      <Pencil size={11} />編集
+                    </button>
+                  ) : null}
                 </div>
                 {(() => {
                   const scopeDef = PROPERTY_SCOPES.filter(sc => sc.value === (ws.property_scope || 'undecided'))[0]

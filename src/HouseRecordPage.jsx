@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { ChevronLeft, X, Loader, Plus } from 'lucide-react'
 import { supabase } from './supabaseClient'
 import WorkspaceNav from './WorkspaceNav'
@@ -63,10 +63,17 @@ function PrefillCreateModal({ house, onClose }) {
   const [createdWsId, setCreatedWsId] = useState(null)
   const [partialFailures, setPartialFailures] = useState([])
   const [ownerFailed, setOwnerFailed] = useState(false)
+  const inFlightRef = useRef(false)
 
   const handleChange = (key, value) => setForm(prev => ({ ...prev, [key]: value }))
 
   const handleSubmit = async () => {
+    if (inFlightRef.current) return
+    inFlightRef.current = true
+    try { await doSubmit() } finally { inFlightRef.current = false }
+  }
+
+  const doSubmit = async () => {
     if (!form.title || !form.customer_name || !form.contract_type) {
       setError('案件名・お客様名・契約種別は必須です'); return
     }
@@ -300,6 +307,7 @@ function PrefillCreateModal({ house, onClose }) {
           </button>
           <button
             onClick={handleSubmit}
+            disabled={submitting}
             style={{ flex: 1, background: submitting ? 'rgba(201,168,76,0.5)' : '#c9a84c', color: '#0A0F1E', border: 'none', borderRadius: 8, padding: '10px', fontSize: 14, fontWeight: 500, cursor: submitting ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
           >
             {submitting ? <Loader size={14} /> : null}
