@@ -18,6 +18,7 @@ function formatDate(iso) {
 export default function HousesListPage() {
   const [records, setRecords] = useState([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
   const [query, setQuery] = useState('')
   const [currentUserId, setCurrentUserId] = useState(null)
   const [isAdmin, setIsAdmin] = useState(false)
@@ -45,11 +46,12 @@ export default function HousesListPage() {
         setOwnedOrgId(owned)
         setIsAdmin(!!owned)
       }
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('house_records')
-        .select('*')
+        .select('*, house_record_transactions(count)')
         .is('deleted_at', null)
         .order('updated_at', { ascending: false })
+      if (error) { setLoadError(true); setRecords([]); setLoading(false); return }
       setRecords(data || [])
       setLoading(false)
     }
@@ -62,6 +64,11 @@ export default function HousesListPage() {
     const check = (str) => (str || '').normalize('NFKC').toLowerCase().includes(q)
     return check(r.property_name) || check(r.address_raw) || check(r.contract_type)
   }) : records
+
+  const txCountLabel = (r) => {
+    const agg = Array.isArray(r.house_record_transactions) ? r.house_record_transactions[0] : null
+    return (agg && typeof agg.count === 'number') ? agg.count + '回' : '-'
+  }
 
   const isOrgOwnerOf = (row) => Boolean(ownedOrgId) && row.org_id === ownedOrgId
   const canDelete = (r) => isOrgOwnerOf(r) || (r.created_by ? r.created_by === currentUserId : false)
@@ -113,6 +120,12 @@ export default function HousesListPage() {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', paddingTop: 60, gap: 10 }}>
             <span style={{ color: '#64748B', fontSize: 14, fontWeight: 400 }}>読み込み中...</span>
           </div>
+        ) : loadError ? (
+          <div style={{ textAlign: 'center', paddingTop: 60 }}>
+            <div style={{ fontSize: 14, color: '#64748B', fontWeight: 400 }}>
+              家カルテを読み込めませんでした。画面を再読み込みしてください。
+            </div>
+          </div>
         ) : filtered.length === 0 ? (
           <div style={{ textAlign: 'center', paddingTop: 60 }}>
             <div style={{ fontSize: 14, color: '#64748B', fontWeight: 400 }}>
@@ -138,7 +151,7 @@ export default function HousesListPage() {
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 8, flexShrink: 0 }}>
                     <span style={{ fontSize: 11, padding: '3px 10px', borderRadius: 20, fontWeight: 500, background: 'rgba(201,168,76,0.12)', color: '#c9a84c', border: '1px solid rgba(201,168,76,0.3)', whiteSpace: 'nowrap' }}>
-                      {r.transaction_count || 0}回
+                      {txCountLabel(r)}
                     </span>
                     {canDelete(r) ? (
                       <button onClick={(e) => handleDelete(e, r)} title="削除" style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 4, display: 'flex', alignItems: 'center', color: '#64748B', borderRadius: 6 }}>
